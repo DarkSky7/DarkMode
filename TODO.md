@@ -1,5 +1,93 @@
 # DarkMode — TODO / workstream tracker
 
+## 2026-12-02 — 1.3.3: the palette reaches pages that bring their own dark theme
+
+Reported by Mike: *"get it working on Google search results pages … where most of
+the text is currently white"* (`google.com/search?q=casimir+effect+negative+energy`).
+Full write-up: `amo-release-notes-1.3.3.md`.
+
+### Done
+- [x] **`cr-ink`, a fourth engine class with no filter.** A natively-dark page is
+      handed back by the auto-dark guard (correct since 1.1.1) — which also left
+      the palette sweep with no class to run under, so 63 of 63 visible text
+      elements stayed the site's plain white. `handBackToNative()` now reverts,
+      then adds `cr-ink` and re-sweeps. `content.css` has no rules for it;
+      `engineOn()` still excludes it so the brightness ceiling never runs.
+- [x] **Neutral ink only on ink-only pages.** The first pass tinted 197 of 197
+      elements — links included — and the SERP read as one flat teal wall
+      (screenshot-checked). The glare rule is right on an inverted page and wrong
+      on a page whose plate is the site's own; `r.def && inkOnly` now requires
+      neutral ink.
+- [x] **`inkIsLightBroad()`** — Google's `#e6e8f0` is a cool white (spread 10/255,
+      HSL saturation 0.245) that failed the 0.20 neutrality gate, leaving 41
+      near-white elements untinted once glare was closed off. A spread ≤ 24/255
+      counts as grey, ink-only pages only.
+- [x] **Verified live**: `cr-ink`, `filter: none`, 372 tagged, coverage 198/198,
+      `stillWhite 0`, no exceptions; `python.org` still `cr-dark`
+      `invert(1)`; `youtube.com` native-dark OK with thumbnails unfiltered.
+- [x] **`amo-release.py` bump no longer aborts halfway** when `popup.js` (which
+      now derives VERSION from the manifest) has no literal to rewrite.
+- [x] **AMO credentials restored**: the account key had been revoked
+      (`401 Unknown JWT iss`) — every upload since 1.0.21 had been failing.
+      New key in `~/.ssh/amo-darkmode.env`; `auth` returns 200.
+
+### Open
+- [ ] **`scripts/test-inversion.py` has 5 pre-existing failures**, identical
+      against the untouched `dist/DarkMode-1.3.2` build: `no assertions captured`
+      plus the capture-seed, fill-painted-tag, (0,4,1)-outrank and
+      inheriting-child cases. The "no assertions captured" one probably means a
+      fixture page never loaded, which may explain the other four. Not caused by
+      1.3.3; fix before trusting that harness again.
+- [ ] **Ink-only tinting is global.** Every natively-dark site now gets its
+      white/grey ink tinted (YouTube included). If that turns out to be too
+      broad, the natural knob is a per-host opt-out reusing `dmLightHosts`, or
+      gating ink-only on `darkHosts` (sites the user remembered) rather than
+      auto-dark.
+
+## 2026-12-05 — 1.3.2: the whole site, not every page; the tripled invert
+
+Reported by Mike in Chromium on AliExpress: *"I have to enable it on EVERY page …
+Also some of the images … are being inverted."* Full write-up:
+`amo-release-notes-1.3.2.md`.
+
+### Done
+- [x] **A remembered site is no longer handed back by the tone guard.** The
+      load+1200 ms guard had no `autoApplied` test, so it reverted a darkening
+      the user had asked for; measured on `aliexpress.us/item/…`, `cr-dark`
+      applied at 678 ms and was stripped at 6574 ms with `remembered: true`.
+- [x] **`plateTone()`** — the canvas is wherever the site painted it. 20 viewport
+      points, first opaque fill votes; abstains on photos and on our own tuner
+      panel; reads through our own brightness cap (`data-dm-capbg`) the way
+      `authoredInk()` reads ink; never caches an abstention.
+- [x] **`mapEntry()` site identity** — an entry in `darkHosts` / `dmLightHosts`
+      matches its host or any subdomain of it (the rule 1.3.1 gave the repaint
+      engine), shared by `content.js` and `popup.js`.
+- [x] **`dimPhotos()` parity is measured, not inherited** — the inline
+      `invert(1) brightness()` it used to pin could not be cancelled by
+      `[data-cr-bgphoto="1"] img{filter:none}`, which is a stylesheet rule and so
+      loses to an inline `!important`; the banner slogan sat at net 3. The marker
+      now records the parity it wrote for, so a later restore rewrites it.
+- [x] **Instruments (kept):** `scripts/cdp-track.mjs` (time series + mid-dark
+      census + probe2 in the content-script world + screenshot),
+      `probe-bg-negative.js`, `probe-plate-points.js`, `probe-dm-state.js`,
+      `probe-testhost.js` (writes and removes ONE throwaway `darkHosts` entry).
+
+### Open
+- [ ] **`frame-verify.mjs` case 3 is stale.** `page-not-dark: frame untouched`
+      and `frame stays light` fail because the case assumes an extension that
+      does nothing until asked; auto-dark has been the default since 1.1.0.
+      Reproduced identically against the 1.3.1 build, so it is pre-existing.
+      Rewrite the case as "page explicitly excluded via dmLightHosts".
+- [ ] **A dark wordmark still inverts to its complement.** AliExpress's
+      `a.pc-header--logoImg--mDbiT4k` measures meanL 0.15 (a DARK logo cut out of
+      its background, coverage 0.21), so `lightArt` correctly refuses to restore
+      it (restoring would put dark ink on a dark page) and the page filter turns
+      the brand accent cyan. Inherent to a colour-wheel invert; the alternatives
+      are an invisible logo or a hue-rotate, which the user spec forbids.
+- [ ] The `div.choice-mind--mask` / `#sidecart` plates (opaque, meanL ≈ 0.99)
+      still invert — correct for a white panel, worth a second look only if a
+      human says a specific banner reads wrong.
+
 ## 2026-11-11 — release automation (ends the manual devhub loop)
 
 - [x] **`scripts/amo-release.py`** — four commands:

@@ -9,7 +9,7 @@
    content.css and do nothing until the class exists. */
 (function () {
   'use strict';
-  const VERSION = '1.1.1';
+  const VERSION = '1.3.3';
   const HOST = location.hostname.replace(/^www\./, '');
 
   if (window.top !== window) return; // frames: parent handles the page
@@ -17,6 +17,17 @@
 
   const KEY = 'cr-dark';        // filter-inversion engine
   const KEY_REPAINT = 'cr-repaint';  // measurement-repaint engine
+  /* A THIRD, FILTER-FREE MODE: palette-only (1.3.3). A page that ships its own
+     dark theme (Google's SERP is the measured case: body rgb(34,36,42), no
+     color-scheme declaration) must not be inverted — inverting it fakes the
+     light version, which is why this engine backs out. But backing out ALL the
+     way left its ink at the site's plain white, and the palette is the whole
+     product: measured on `google.com/search?q=casimir+effect+negative+energy`,
+     63 of 63 visible text elements rendered near-white with zero tint. So this
+     class says "do not touch the paint; the ink is still ours". It gates the
+     tone rules only (tuner.js DARK_SCOPE); content.css has no rules for it and
+     MUST NOT gain any — a rule here would paint a page we do not own. */
+  const KEY_INK = 'cr-ink';
   // Elements that render media themselves — never treated as "a painted surface".
   const MEDIA_TAGS_BG = /^(IMG|VIDEO|CANVAS|SVG|PICTURE|IFRAME|OBJECT|EMBED)$/;
 
@@ -54,7 +65,57 @@
   const REPAINT = {
     'carlyletheassolutions.com': { label: 'CTS Wardrobe' }
   };
-  const ENGINE = Object.prototype.hasOwnProperty.call(REPAINT, HOST) ? 'repaint' : 'filter';
+  /* ── A LOAD-BALANCING SUBDOMAIN IS THE SAME SITE (1.3.1) ───────────────────
+     Mike, 2026-12-04: "current Chromium Dark Mode of Carlyle's has a lot of
+     gray background where black used to be; text is or went to black with some
+     white, but little cyan except for icons in the individual outfit panes."
+
+     Measured: the wardrobe URL redirected to **us2.carlyletheassolutions.com**,
+     which is the identical app on a different node — but the lookup below was an
+     exact hostname match, so `us2.…` fell through to the FILTER engine and the
+     page was inverted instead of repainted. That single miss produces every
+     symptom he described, because this app is precisely the case inversion
+     cannot serve (see the block above): its light-blue body inverts to mud
+     brown, its light panels invert into mid greys, and ink designed dark is
+     flipped light while ink designed light is flipped dark — so the page reads
+     as grey slabs with black text and the accent can only survive in odd-parity
+     complements.
+
+     The general point: an entry names a SITE, and sub-domains of that site are
+     still that site. `www.` was already special-cased; a CDN/LB prefix was not,
+     and any site behind one (us2., cdn., m., shop.) would have silently lost its
+     engine. Match the entry itself or any prefix of it, never the other way
+     round (login.example.com must not claim example.co.uk). */
+  /* ── A SUBDOMAIN IS THE SAME SITE (1.3.2) ─────────────────────────────────
+     Mike, 2026-12-05: "I'd prefer it treated the whole site identically" — on
+     AliExpress every page had to be enabled again, and the per-site state is
+     keyed by hostname, so `www.aliexpress.us`, `us.aliexpress.com` and
+     `m.aliexpress.us` are three different sites to an exact-match lookup.
+     `www.` was already stripped above, which hides the problem on the obvious
+     URLs and leaves every CDN/locale/load-balancing prefix (m., us., ar., us2.)
+     falling through to the auto-dark default with no memory behind it.
+
+     The rule is the one repaintEntry() below was given in 1.3.1: an entry names
+     a SITE, so it matches its own host or any subdomain of it — never the other
+     way round (`login.example.com` must not claim `example.co.uk`, and
+     `4.0.aliexpress.us` must not hand the state of `aliexpress.us` to a
+     lookalike TLD).
+     ────────────────────────────────────────────────────────────────────────── */
+  function mapEntry(map, host) {
+    if (!map || typeof map !== 'object') return undefined;
+    if (Object.prototype.hasOwnProperty.call(map, host)) return map[host];
+    for (const key in map) {
+      if (!Object.prototype.hasOwnProperty.call(map, key)) continue;
+      if (host.length > key.length && host.slice(-(key.length + 1)) === '.' + key) return map[key];
+    }
+    return undefined;
+  }
+
+  function repaintEntry(host) {
+    return mapEntry(REPAINT, host) || null;
+  }
+  const REPAINT_HIT = repaintEntry(HOST);
+  const ENGINE = REPAINT_HIT ? 'repaint' : 'filter';
   const OWN_KEY = ENGINE === 'repaint' ? KEY_REPAINT : KEY;
 
   /* A PAGE THAT REWRITES className CANNOT BE ALLOWED TO DISARM THE ENGINE
@@ -102,6 +163,7 @@
 
   function apply() {
     engineWanted = true;
+    document.documentElement.classList.remove(KEY_INK);   // ink-only mode yields to a real invert
     document.documentElement.classList.add(OWN_KEY);
     startClassGuard();
     if (ENGINE === 'repaint') startSurfaceRepaint();
@@ -114,6 +176,7 @@
   }
   function revert() {
     engineWanted = false;
+    document.documentElement.classList.remove(KEY_INK);   // "off" means off, ink included
     document.documentElement.classList.remove(OWN_KEY);
     // an engine change must not leave the other engine's class behind
     document.documentElement.classList.remove(ENGINE === 'repaint' ? KEY : KEY_REPAINT);
@@ -135,6 +198,27 @@
     try { if (window.__dmResweep) window.__dmResweep(); } catch (e) {}
   }
   function isDark() { return document.documentElement.classList.contains(OWN_KEY); }
+
+  /* ── HAND A NATIVELY-DARK PAGE BACK, WITH ITS INK STILL OURS (1.3.3) ───────
+     The two guards below end with this instead of a bare revert(). Order
+     matters: revert() must run FIRST because it restores the inline paint our
+     brightness passes wrote (the 1.1.1 lesson — leftover `filter: invert(1)`
+     on 47 images), and it re-sweeps with no engine class, which clears every
+     stale `data-dm-tone`. Only then does the ink class go on, and the sweep
+     re-tags the site's own white/grey ink against the site's own plates.
+
+     Nothing else is started: no class guard (engineWanted stays false),
+     no surface normaliser, no brightness ceiling — `engineOn()` in tuner.js
+     deliberately does NOT accept `cr-ink`, so capSurfaces() never runs and the
+     page's fills are never touched. Ink only. */
+  function handBackToNative() {
+    revert();
+    try {
+      document.documentElement.classList.add(KEY_INK);
+      if (window.__dmResweep) window.__dmResweep();
+    } catch (e) {}
+  }
+  function isInked() { return document.documentElement.classList.contains(KEY_INK); }
 
   /* ── DENY LIST — sites where inverting is the WRONG TOOL (2026-10-28) ──────
      An app that ships its own themes plus its own accent colours cannot be
@@ -247,6 +331,30 @@
       return [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]];
     }
     function lum(c) { return (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255; }
+
+    /* THE PALETTE REPLACES THE LIFT ON REPAINT SITES (1.3.1). Mike, 2026-11-30:
+       "can you get more of the white text displayed in something like the
+       existing cyan on carlyletheassolutions.com ... button names, titles, text
+       entry box, outfit names". Measured there: 108 near-white text owners, 0
+       accented. Two reasons, and both are in this file's neighbours:
+         * sweepTone() was gated to the INVERT engines, so no accent rule was
+           emitted at all (fixed in tuner.js);
+         * the ink written here is inline `!important`, which no stylesheet
+           outranks — and on a repaint site `lift(c)` is near-white BY
+           CONSTRUCTION, so even an accent rule that existed could not repaint it.
+       So the ink has to come from the palette at the point of the write. Ask the
+       tuner for the live palette (it resolves master + per-site override) and use
+       it whenever it can carry the text against the plate; keep the lift when it
+       cannot. */
+    function paletteFromTuner() {
+      try {
+        const t = window.__dmTuner;
+        const st = t && t.state ? t.state() : null;
+        if (!st || !st.accent || !st.ink) return null;
+        const c = parseColor(st.ink);
+        return c && c[3] > 0.5 ? c : null;
+      } catch (e) { return null; }
+    }
 
     /* Does this element directly own visible text? Colour inherits, so only the
        elements that actually render glyphs need a colour written onto them.
@@ -515,7 +623,18 @@
           }
           if (!ours) continue;
         }
-        el.style.setProperty('color', conf.globalInk ? lift(c) : palette.ink, 'important');
+        /* Palette first on a repaint site: `lift(c)` there is a lighter version of
+           the ORIGINAL colour, i.e. near-white for the white ink these apps use.
+           Keep legibility in charge — the palette is only taken when it clears
+           4:1 against the plate, otherwise the lifted ink stands. */
+        let ink = conf.globalInk ? lift(c) : palette.ink;
+        if (conf.globalInk) {
+          const pal = paletteFromTuner();
+          if (pal && contrast(wcagLum(pal), wcagLum(bgc)) >= 4.0) {
+            ink = 'rgb(' + pal[0] + ',' + pal[1] + ',' + pal[2] + ')';
+          }
+        }
+        el.style.setProperty('color', ink, 'important');
         el.dataset.crInk = '1';
       }
 
@@ -748,6 +867,14 @@
           const d = cx.getImageData(0, 0, W, H).data;
           let sat = 0, n = 0, minL = 1, maxL = 0, sumL = 0;
           const buckets = new Set();
+          /* CHROMA PAIRS (1.3.1): how many distinct HUE relationships the sample
+             spans, independent of how light or dark it is. A photograph or a
+             printed pattern crosses several; a two-tone glyph, a flat plate and
+             a greyscale antialias ramp all collapse to one or two. This is the
+             test that separates "a picture" from "UI furniture painted in
+             colour", and unlike mean saturation it does not care whether the
+             picture happens to be muted. */
+          const chroma = new Set();
           for (let i = 0; i < d.length; i += 4) {
             if (d[i + 3] < 40) continue;
             const r = d[i] / 255, g = d[i + 1] / 255, bl = d[i + 2] / 255;
@@ -758,6 +885,7 @@
                This is what lets SMALL backgrounds be judged: size alone cannot
                tell an 80x80 product thumbnail from an 80x80 icon. */
             buckets.add(((d[i] >> 3) << 10) | ((d[i + 1] >> 3) << 5) | (d[i + 2] >> 3));
+            chroma.add((((d[i] - d[i + 1] + 255) >> 3) << 6) | (((d[i + 1] - d[i + 2] + 255) >> 3)));
             const l = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
             if (l < minL) minL = l;
             if (l > maxL) maxL = l;
@@ -797,8 +925,42 @@
              pure white glyph on transparency has spread 0 and still needs
              restoring. */
           const lightArt = coverage >= 0.08 && coverage <= 0.85 && meanL >= 0.5;
+          /* PATTERN (1.3.1) — an OPAQUE raster that is a PICTURE rather than a
+             fill. A repeating fabric or wallpaper tile is tonally EVEN BY
+             CONSTRUCTION (that is what makes it repeat without a seam), so the
+             `photo` test's demand for spread >= 0.35 can never describe one.
+
+             A saturation floor was tried and REJECTED on measurement: three
+             visible chips on the measured page are genuinely muted fabrics —
+             `44327.zoom.jpg` distinct 29, coverage 1.0, sat 0.096 — and sat
+             0.15 excluded them. Muted is not the same as flat.
+
+             Three independent conditions describe "a texture", and each is doing
+             separate work. Measured, with synthetic controls built through this
+             same maths:
+
+               condition            fabric 44323   white plate + dark glyph   grey ramp
+               distinct >= 20              25               13                  16
+               chroma  >= 2                 2                1                   1
+               spread  <= 0.60          0.249             ~0.8                ~1.0
+
+             * `distinct` — a picture spans many colour buckets.
+             * `chroma`  — it crosses more than one hue relationship. This is
+               what refuses greyscale artwork of any tone (chroma 1), including
+               the Ambient Weather white dial disc.
+             * `spread <= 0.60` — a TEXTURE is tonally COMPACT, while a glyph on
+               a plate is bimodal (ink and plate at opposite ends). This is the
+               mirror of `photo`, which demands a WIDE spread; between them the
+               two cover both extremes and leave the middle to UI furniture.
+
+             Restoring a low-contrast coloured glyph on a pale plate remains
+             possible in principle; `hadText` still vetoes every element that
+             carries visible text, which is the case that actually bites. */
+          const pattern = coverage >= 0.85 && distinct >= 20 &&
+                          chroma.size >= 2 && spread <= 0.60;
           return { sat: s, distinct: distinct, spread: spread, meanL: meanL,
-                   coverage: coverage, lightArt: lightArt,
+                   coverage: coverage, lightArt: lightArt, pattern: pattern,
+                   chroma: chroma.size,
                    photo: spread >= 0.35 && distinct >= 8 };
         })
         .catch(function (e) {
@@ -1028,6 +1190,13 @@
         const el = els[i];
         if (MEDIA_TAGS_BG.test(el.tagName)) continue;
         if (el.dataset.crBgphoto) continue;                 // already handled
+        /* An image that FAILED to measure used to leave no marker, so every
+           later pass counted it as new work and spent budget on it again. With a
+           60-per-pass cap that starves the queue permanently: 60 unmeasurable
+           backgrounds above an element means that element is never measured, on
+           any pass, ever. Mark the attempt so the budget only ever moves
+           forward. */
+        if (el.dataset.crBgskip) continue;                  // measured, unmeasurable
         const box = el.getBoundingClientRect();
         /* Two-tier floor (1.0.24). 10,000 px² stays the bar for anything we
            cannot judge by content, but a real product thumbnail is 80x80
@@ -1035,8 +1204,27 @@
            order rows measured a photographic 67x63 fitting that rendered BLUE
            (the complement of brass) because the floor skipped it. Small
            backgrounds are now allowed when the sample looks photographic —
-           see `photo` in imageColourfulness. */
-        if (box.width * box.height < 2500) continue;        // sprites/icons
+           see `photo` in imageColourfulness.
+
+           Lowered 2,500 -> 100 (1.3.1). 2,500 is a 50x50 box and a BigCommerce
+           option SWATCH is 20x20 = 400 px², so the floor did not merely
+           mis-classify those chips — it `continue`d before measuring them, which
+           is why lowering the content thresholds alone changed nothing at all.
+           The same page also paints a 10x10 `/10w/` variant of the identical
+           control, and 102 of those sit in a horizontally scrolled list.
+
+           The floor is now only a "too small to carry a legible picture" cost
+           bound, because the content tests have become strong enough to carry
+           the decision themselves (`pattern` needs 20 colour buckets across 4
+           hue relationships; a glyph or a plate cannot reach that). A floor is a
+           proxy for a measurement — now that the measurement exists, the proxy
+           should be as small as it can honestly be.
+
+           64, not 100: the 10x10 swatch variant lays out at a FRACTIONAL size,
+           so its measured area is 99.x, and a floor of exactly 100 skipped it
+           for the sake of half a pixel. Never place a threshold on a value the
+           layout engine produces non-integers for. */
+        if (box.width * box.height < 64) continue;          // sprites/icons
         let cs, bi;
         try { cs = getComputedStyle(el); bi = cs.backgroundImage; } catch (e) { continue; }
         if (!bi || bi === 'none' || bi.indexOf('url(') === -1) continue;
@@ -1061,7 +1249,11 @@
         const autoSize = cs.backgroundSize === 'auto';
         (function (node, url, hadText, repeats, autoSize, box) {
           imageColourfulness(url).then(function (st) {
-            if (!st) return;                                // unmeasurable -> warn, stay inverted
+            if (!st) {                                      // unmeasurable -> warn, stay inverted
+              /* Leave a marker: see the crBgskip guard in pass(). */
+              try { node.dataset.crBgskip = '1'; } catch (e) {}
+              return;
+            }
             try {
               node.setAttribute(BGMEAN_ATTR, st.meanL.toFixed(3));
               node.setAttribute(BGCOV_ATTR, st.coverage.toFixed(3));
@@ -1100,12 +1292,14 @@
             /* Three ways to earn a restore, and the sat-only rule that used to
                be the whole test still covers the large case it was written for:
                  photo      colourful raster of any size  (product shots)
+                 pattern    opaque richly-coloured tile      (fabric/wallpaper)
                  lightArt   cut-out light artwork         (wordmarks, logos)
                  sat>=0.12  the original large-element test, unchanged
                Anything else -- a flat plate, a dark glyph, an opaque disc -- is
                UI furniture and inverting it is what the page filter is for. */
             const big = box.width * box.height >= 10000;
-            if (!st.photo && !st.lightArt && !(big && st.sat >= 0.12)) return;
+            if (!st.photo && !st.pattern && !st.lightArt &&
+                !(big && st.sat >= 0.12)) return;
             node.dataset.crBgphoto = '1';
           });
         })(el, m[1], hadText, repeats, autoSize, box);
@@ -1131,14 +1325,24 @@
   function startSurfaceRepaint() {
     if (repaintStarted.done) return;
     repaintStarted.done = true;
-    window.__crRepaintFix = startSurfaceNormaliser({
+    const conf = {
       rootSel: 'body',
       gate: function () { return isDark(); },
       fallbackSurf: 'rgb(28,31,38)',
       fallbackInk: 'rgb(232,234,240)',
       globalInk: true,
       tiles: true
-    });
+    };
+    /* Publish the surface so the brightness cap can paint IT instead of a grey
+       (1.3.1). Measured on the wardrobe app: item cells and the dock panels are
+       white, so the cap dimmed them to rgb(149,149,149) — and once they are mid
+       grey the ink engine is right to choose black on a 7.01:1 plate, so text
+       that should be cyan stays black, and the repainter (which only claims
+       fills at lum >= 0.75) walks past the grey slab it should have owned. The
+       fix is not for the cap to stand down — that gives two writers and has
+       livelocked this page three times — but for it to write THIS colour. */
+    try { window.__crRepaintSurf = conf.fallbackSurf; } catch (e) {}
+    window.__crRepaintFix = startSurfaceNormaliser(conf);
   }
 
   /* Is the page ALREADY dark (native dark theme, browser auto-dark, or another
@@ -1160,6 +1364,108 @@
          page's colour. Reading it as "light" made the guard that backs out of a
          natively-dark page unable to fire, because <html> always measured white
          once we had applied. It is now inconclusive, and an ink sample decides. */
+  /* ── THE PLATE IS WHEREVER THE SITE PAINTED IT (1.3.2) ─────────────────────
+     toneNatural() asks <body> then <html> for a background colour and, when
+     neither answers, jumps straight to the ink sample. That assumes a site
+     paints its canvas on the root. The AliExpress item page does not: measured
+     2026-12-05, <body> AND <html> both compute `rgba(0, 0, 0, 0)` while a
+     descendant div paints #f2f2f2. The ink fallback then answered for the whole
+     page from the elements that carry their own pale ink — promo banners, price
+     chips, "sold out" badges — and returned mean 0.599-0.636 over 49-54 owners:
+     "light ink, therefore a dark theme", on a page whose canvas is plainly
+     white. That single wrong answer is what the 1200 ms guard acted on.
+
+     So ask the question where a painter would look. Sample points across the
+     viewport and take the FIRST OPAQUE FILL painting each one, then let the
+     VOTES decide: a page can carry a dark hero and a white canvas, and the
+     canvas is the answer. Two abstentions matter and both are deliberate:
+       * a photo — an <img>/<video>/<canvas> at that point, or a plate painting
+         a background-image. A photograph's brightness says nothing about the
+         theme, and guessing from one is how a white product shot turns into
+         "this page is light" on a dark shop;
+       * our own tuner panel, which is UI we painted.
+     `document.documentElement` is skipped rather than voted on: while we are
+     applied its background is OUR forced #fff, not the page's.
+     Fewer than 4 decided points is not evidence, so it abstains ('unknown') and
+     the ink fallback still gets its say on a page that genuinely paints nothing. */
+  function plateTone() {
+    const de = document.documentElement;
+    if (!de || typeof document.elementsFromPoint !== 'function') return 'unknown';
+    const w = window.innerWidth || 0, h = window.innerHeight || 0;
+    if (w < 80 || h < 80) return 'unknown';
+    const parts = function (col) {
+      const m = String(col || '').match(/[\d.]+/g);
+      if (!m || m.length < 3) return null;
+      return { r: +m[0], g: +m[1], b: +m[2], a: m.length > 3 ? +m[3] : 1 };
+    };
+    const lumOf = function (c) { return (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255; };
+    /* OUR OWN PAINT IS NOT THE SITE'S PLATE (1.3.2) — the same rule 1.2.0 learned
+       for ink. tuner.js's brightness cap writes `background-color: … !important`
+       inline on surfaces it dims and remembers the authored inline value in
+       data-dm-capbg, so `getComputedStyle` reports OUR fill. Measured on the
+       fixture: a card authored #1b1e24 read back as rgb(104,106,110) — mid-grey,
+       i.e. no vote at all, which is how a natively-dark page slipped through the
+       guard and stayed inverted. Strip our declaration for one SYNCHRONOUS read
+       (style recalc, no paint), then put the inline style back byte for byte. */
+    function siteFill(el, cs) {
+      if (!el.hasAttribute('data-dm-capbg')) return cs.backgroundColor;
+      const saved = el.getAttribute('style');
+      try {
+        el.style.removeProperty('background-color');
+        return getComputedStyle(el).backgroundColor;
+      } catch (e) { return cs.backgroundColor; }
+      finally { try { if (saved !== null) el.setAttribute('style', saved); } catch (e) {} }
+    }
+    let light = 0, dark = 0;
+    const COLS = 5, ROWS = 4;
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        const x = Math.round(w * ((c + 1) / (COLS + 1)));
+        const y = Math.round(h * ((r + 1) / (ROWS + 1)));
+        let stack = null;
+        try { stack = document.elementsFromPoint(x, y); } catch (e) { continue; }
+        if (!stack || !stack.length) continue;
+        for (let i = 0; i < stack.length; i++) {
+          const el = stack[i];
+          if (el === de) break;                                  // our forced #fff
+          if (MEDIA_TAGS.test(el.tagName)) break;                 // a photo: abstain
+          if (el.id === 'dm-tuner-root' || (el.closest && el.closest('#dm-tuner-root'))) continue;  // our UI: look underneath
+          let cs;
+          try { cs = getComputedStyle(el); } catch (e) { break; }
+          if (cs.backgroundImage && cs.backgroundImage !== 'none') break;   // a photo plate
+          const bg = parts(siteFill(el, cs));
+          if (!bg || bg.a < 0.5) continue;                        // see through it
+          const l = lumOf(bg);
+          if (l >= 0.55) light++;
+          else if (l <= 0.28) dark++;
+          break;                                                  // opaque mid-grey: no vote
+        }
+      }
+    }
+    const decided = light + dark;
+    if (decided < 4) return 'unknown';
+    if (light >= decided * 0.6) return 'light';
+    if (dark >= decided * 0.6) return 'dark';
+    return 'unknown';
+  }
+
+  /* Memoised, but ONLY a decided answer is cached. 'unknown' is exactly what a
+     page measures while it is still painting, and handing that stale answer to
+     the guard 1.2 s later is how the dark-theme fixture kept its invert: measured
+     2026-12-05, plateTone() ran at DOMContentLoaded+150 ms (nothing painted yet,
+     'unknown' cached for 1.5 s), the load+1200 ms guard re-read the cache and got
+     'unknown', and a page that plainly ships a dark theme stayed inverted. An
+     abstention is cheap to re-derive and is the one answer most likely to change,
+     so it is never cached. */
+  let plateCache = { at: 0, tone: 'unknown' };
+  function plateToneCached() {
+    const now = Date.now();
+    if (plateCache.tone !== 'unknown' && now - plateCache.at < 1500) return plateCache.tone;
+    const t = plateTone();
+    plateCache = { at: now, tone: t };
+    return t;
+  }
+
   function toneNatural(ignoreFilter) {
     try {
       const st = getComputedStyle(document.documentElement);
@@ -1191,9 +1497,20 @@
         }
         break; // opaque mid-grey — inconclusive
       }
+      /* THE PLATE SAMPLE (1.3.2), before the ink fallback: a site that paints its
+         canvas on a descendant is far more common than one that paints nothing,
+         and ink is the weaker evidence of the two. */
+      const plate = plateToneCached();
+      if (plate === 'light' || plate === 'dark') return plate;
       /* INK FALLBACK: white type on an unpainted canvas is a dark theme with no
          declaration. Sample the SITE's own ink (elements we have already painted
-         carry our tone attribute, so their colour is ours and is skipped). */
+         carry our tone attribute, so their colour is ours and is skipped).
+
+         Only INK counts (1.3.2). A <script>/<style> owns a text node and computes
+         a colour, so the old test happily averaged JavaScript source into the
+         page's tone; an element with no rendered box at all (display:none, an
+         unrendered <template>) contributed its colour too. Both are opinions
+         about markup, not about the page a human is looking at. */
       const body = document.body;
       if (body) {
         let sum = 0, n = 0;
@@ -1201,13 +1518,18 @@
         for (let i = 0; i < els.length && n < 300; i++) {
           const el = els[i];
           if (el.nodeType !== 1 || el.id === 'dm-tuner-root' || el.hasAttribute('data-dm-tone')) continue;
+          if (/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|TITLE|HEAD|META|LINK)$/.test(el.tagName)) continue;
           let owns = false;
           for (let k = el.firstChild; k; k = k.nextSibling) {
             if (k.nodeType === 3 && k.nodeValue && k.nodeValue.trim()) { owns = true; break; }
           }
           if (!owns) continue;
+          let rects = null;
+          try { rects = el.getClientRects(); } catch (e) { continue; }
+          if (!rects || !rects.length) continue;                  // paints nothing
           let c = null;
           try { c = getComputedStyle(el); } catch (e) { continue; }
+          if (c.visibility === 'hidden') continue;
           const m2 = String(c.webkitTextFillColor || c.color || '').match(/[\d.]+/g);
           if (!m2 || m2.length < 3) continue;
           const a2 = m2.length > 3 ? +m2[3] : 1;
@@ -1254,10 +1576,10 @@
   let autoApplied = false, manualTouch = false;
   try {
     chrome.storage.sync.get(['darkHosts', 'dmAuto', 'dmLightHosts'], (got) => {
-      remembered = !!((got.darkHosts || {})[HOST] || (got.darkHosts || {})['*']);
+      remembered = !!(mapEntry(got.darkHosts, HOST) || (got.darkHosts || {})['*']);
       autoOn = got.dmAuto !== false;
       lightHosts = got.dmLightHosts || {};
-      if (remembered || (autoOn && !lightHosts[HOST])) { apply(); report(); autoApplied = !remembered; }
+      if (remembered || (autoOn && !mapEntry(lightHosts, HOST))) { apply(); report(); autoApplied = !remembered; }
     });
   } catch (e) { /* storage unavailable (chrome:// etc.) — stay inert */ }
 
@@ -1272,12 +1594,26 @@
      stripped cr-repaint 1200 ms after load and left a half-dark page — dark
      panels on a light-blue body with light text. A guard cannot distinguish
      "natively dark" from "darkened by us" by measuring the result, so on
-     repaint hosts it must not run at all. */
+     repaint hosts it must not run at all.
+
+     AND IT MUST NEVER UNDO AN EXPLICIT ASK (1.3.2). This is the bug behind
+     Mike's 2026-12-05 report — "I have to enable it on every page" — measured on
+     aliexpress.us/item/…: cr-dark applied at 737 ms, toneNatural(true) answered
+     'dark' (see the plate sampler below for why the ink sample lied), and at
+     6079 ms the class was gone: load + 1200 ms, exactly this timer. `remembered`
+     was TRUE — aliexpress.us is in darkHosts — so the extension was stripping a
+     darkening the user had asked for, on every page, and the next page began
+     light again. The comment above the DOMContentLoaded guard already promises
+     "a darkening the USER asked for is never undone here"; this guard simply
+     never implemented that. autoApplied is the bit that means "dark because we
+     guessed", and `autoApplied` is false for a remembered host and for any
+     by-hand toggle. */
   try {
     if (ENGINE !== 'repaint') {
       window.addEventListener('load', function () {
         setTimeout(function () {
-          if (isDark() && toneNatural(true) === 'dark') { revert(); report(); autoApplied = false; }
+          if (!autoApplied || manualTouch) return;      // our guess only, never his call
+          if (isDark() && toneNatural(true) === 'dark') { handBackToNative(); report(); autoApplied = false; }
         }, 1200);
       });
       /* AUTO-DARK NEEDS A SECOND OPINION, EARLIER (1.1.0). Applying at
@@ -1291,7 +1627,7 @@
         if (!autoApplied || manualTouch) return;
         setTimeout(function () {
           if (autoApplied && isDark() && toneNatural(true) === 'dark') {
-            revert(); report(); autoApplied = false;
+            handBackToNative(); report(); autoApplied = false;
           }
         }, 150);
       });
@@ -1303,12 +1639,12 @@
   try {
     chrome.storage.onChanged.addListener((ch, area) => {
       if (area !== 'sync') return;
-      if (ch.darkHosts) remembered = !!((ch.darkHosts.newValue || {})[HOST] || (ch.darkHosts.newValue || {})['*']);
+      if (ch.darkHosts) remembered = !!(mapEntry(ch.darkHosts.newValue, HOST) || (ch.darkHosts.newValue || {})['*']);
       if (ch.dmAuto) autoOn = ch.dmAuto.newValue !== false;
       if (ch.dmLightHosts) lightHosts = ch.dmLightHosts.newValue || {};
       if (!ch.darkHosts && !ch.dmAuto && !ch.dmLightHosts) return;
       if (manualTouch) return;
-      const want = remembered || (autoOn && !lightHosts[HOST]);
+      const want = remembered || (autoOn && !mapEntry(lightHosts, HOST));
       if (want && !isDark() && toneNatural() !== 'dark') { apply(); report(); autoApplied = !remembered; }
       else if (!want && isDark() && autoApplied) { revert(); report(); autoApplied = false; }
     });
@@ -1319,8 +1655,8 @@
     if (msg.type === 'dmGetState') {
       sendResponse({
         dark: isDark(), host: HOST, v: VERSION, tone: toneNatural(),
-        auto: autoOn, excluded: !!lightHosts[HOST], remembered: remembered,
-        autoApplied: autoApplied
+        auto: autoOn, excluded: !!mapEntry(lightHosts, HOST), remembered: remembered,
+        autoApplied: autoApplied, ink: isInked()
       });
     }
     else if (msg.type === 'dmSetDark') {
@@ -1346,6 +1682,9 @@
   /* expose for popup debugging / tests */
   window.__darkMode = {
     apply, revert, isDark, tone: toneNatural, host: HOST, version: VERSION,
+    /* the plate question on its own, for scripts/probe-plate-points.js: a probe
+       that re-implements a measurement can only ever agree with itself. */
+    plate: plateTone,
     auto: () => autoOn, lightHosts: () => lightHosts, remembered: () => remembered,
     autoApplied: () => autoApplied
   };

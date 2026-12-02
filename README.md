@@ -185,7 +185,19 @@ wins over a narrower rule saved before it.
 - Node for syntax checks: `/c/Users/Mike2/AppData/Local/hermes/node/node.exe`
   (`node --check content.js popup.js background.js`).
 - On every edit bump BOTH `manifest.json` "version" and the in-script
-  `VERSION` constants so `about:debugging` / the popup show an honest build.
+  `VERSION` constant so `about:debugging` / the popup show an honest build.
+  (`popup.js` derives its version from the manifest since 1.3.3 — don't add a
+  literal back.)
+- **Two engine classes, not one.** `cr-dark` = filter inversion; `cr-repaint` =
+  measured repaint; `cr-ink` (1.3.3) = *no paint at all*, palette on the ink of a
+  page that ships its own dark theme. Only `tuner.js` may react to `cr-ink`;
+  `content.css` rules for it would paint a page we do not own, and `engineOn()`
+  must keep excluding it so the brightness ceiling never runs there.
+- Unpacked content scripts are read once, at extension load. After editing,
+  reload the extension (`node scripts/cdp-extension-reload.mjs --port 9222 --id
+  <ext-id>`; find the id in `Secure Preferences`, the SW is usually asleep) and
+  then open a **new** tab — a tab that predates the reload has a dead content
+  script and will report `Extension context invalidated`.
 
 ### Measuring the palette on a live page (1.1.0)
 
@@ -245,11 +257,13 @@ Canonical artifacts per release:
 Release checklist — skip any step and a change ships "successfully" and does
 nothing:
 
-1. Bump the version in **all three** places. Miss `popup.js` and the popup
-   cheerfully displays the OLD version while running the new code:
+1. Bump the version in **all three** places — `scripts/amo-release.py`'s bump
+   does this, and the popup is the one that bites if you do it by hand:
    - `manifest.json` → `version`
    - `content.js` → `const VERSION`
-   - `popup.js` → `const VERSION`
+   - `popup.js` → no literal any more (1.3.3): it reads
+     `chrome.runtime.getManifest().version`, so it can never drift again. The
+     bump helper rewrites a literal where one exists and skips it otherwise.
 2. Build: `python scripts/package.py`
    Stages `dist/DarkMode-<ver>/` + zip + xpi, mirrors `DarkMode-current`, **and
    copies the new files into every path `loaded-ext-paths.py` reports** — so the

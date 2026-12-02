@@ -64,7 +64,12 @@
      master palette DEFAULT-ON it would mean "revert to light" left the page
      light with cyan text on it. Scope every emitted rule to the same class the
      engine uses (and to the frame's class, for a frame we darkened). */
-  const DARK_SCOPE = ':root:is(.cr-dark,.cr-frame-dark)';
+  /* `.cr-repaint` belongs here (1.3.1). Repaint sites are darkened by OUR OWN
+     colours rather than by a filter, so there is no inversion to reason about —
+     but the gate that decides whether the accent stylesheet may exist at all was
+     listing only the two invert engines, so nothing matched on those sites.
+     Measured on CTS Wardrobe: 108 near-white text owners, 0 accented. */
+  const DARK_SCOPE = ':root:is(.cr-dark,.cr-frame-dark,.cr-repaint,.cr-ink)';
   let accentOn = true, masterInk = PALETTE_INK_DEFAULT, siteInk = {};
   /* Baseline per element, WITH the invert parity it was measured at.
      Two bugs live here. (1) After the first sweep the element's own colour IS
@@ -167,6 +172,53 @@
   const LABEL_BASE_FILL = 'data-dm-labf';
   const LABEL_BASE_SVG = 'data-dm-labs';
   const IMG_BASE = 'data-dm-imgbase';
+
+  /* ── RETRACTING OUR OWN INLINE INK SO THE ACCENT CAN PAINT (1.3.1) ─────────
+     Mike, 2026-12-04: "some links still have white names, Tag Sets, Selected
+     Tags (and text to its right), Displaying … and text to its right."
+
+     Measured on carlyletheassolutions.com/wardrobe: 2,033 elements carried the
+     accent tone tag, the accent stylesheet rule was correct and live (a probe
+     element stamped with data-dm-tone computed to rgb(47,158,174) = #2f9eae),
+     and yet 555 of those tagged elements still rendered #f4f7fa. Every one of
+     them carried an inline `color` (and `-webkit-text-fill-color`) written by
+     our OWN brightness-ceiling label pass — and an inline `!important`
+     outranks a stylesheet `!important` no matter how many `[data-dm-tone]`
+     repetitions the selector carries.
+
+     Why the ceiling pass wrote white at all: it only acts when contrast is
+     INSUFFICIENT (it `continue`s as soon as the current ink clears 4.5:1), so
+     near-white is "already fine" and it never has a reason to swap to the
+     accent. The accent is a preference, not a legibility requirement, so it
+     cannot be expressed through that pass. It has to win here.
+
+     `restoreBase` is the WRONG tool: it writes the authored value back —
+     still inline, still `!important`, still winning. To hand the element back
+     to the stylesheet the property must be ABSENT, so this removes it and
+     drops the recorded base rather than reinstating it. */
+  function releaseInkForAccent(el) {
+    if (!el || !el.style) return false;
+    let changed = false;
+    try {
+      if (el.hasAttribute(LABEL_ATTR)) {
+        el.style.removeProperty('color');
+        el.style.removeProperty('-webkit-text-fill-color');
+        el.style.removeProperty('fill');
+        el.removeAttribute(LABEL_BASE_COLOR);
+        el.removeAttribute(LABEL_BASE_FILL);
+        el.removeAttribute(LABEL_BASE_SVG);
+        el.removeAttribute(LABEL_ATTR);
+        changed = true;
+      }
+      /* The repaint surface normaliser's own write (content.js pass 2). */
+      if (el.getAttribute('data-cr-ink') === '1') {
+        el.style.removeProperty('color');
+        el.removeAttribute('data-cr-ink');
+        changed = true;
+      }
+    } catch (e) {}
+    return changed;
+  }
 
   /** Is the engine's class on this document (top document or a darkened frame)? */
   function engineOn() {
@@ -1409,6 +1461,26 @@
   /** Does this ink need the accent? Grey, or louder than the accent itself. */
   function inkNeedsAccent(hex) { return inkIsLight(hex) || inkIsGlare(hex); }
 
+  /* "WHITE" INCLUDES A SLIGHT CAST ON AN INK-ONLY PAGE (1.3.3).
+     inkIsLight() judges neutrality by HSL saturation (<= 0.20), which is right
+     for a page whose greys the site chose. Google's SERP ink is #e6e8f0 — a
+     cool white with 10/255 of channel spread, saturation 0.245 — so it failed
+     that test by a hair, and once the glare path is closed off on ink-only pages
+     (see sweepTone) the single largest block of text on the page stayed white.
+     Measured: 41 elements near-white with zero tint while the result snippets
+     below them were accented.
+     A spread of 24/255 is still imperceptibly grey (it also covers the warm
+     #9f9b8d family), while Google's blue links (spread 110) and any real badge
+     colour stay out. Applies to the master palette on `cr-ink` only — the
+     light-page behaviour is untouched. */
+  const CAST_MAX = 24;
+  function inkIsLightBroad(hex) {
+    if (inkIsLight(hex)) return true;
+    const c = parseRGB(hex);
+    if (!c || lum(c) < LIGHT_MIN) return false;
+    return (Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2])) <= CAST_MAX;
+  }
+
   /* ══════════════ THE BRIGHTNESS CEILING (1.0.32) ══════════════════════════
      Mike: "*changing the color to anything specific isn't the objective; the goal
      is taming brightness -- dark theme and tolerably bright colors*". So the
@@ -1607,6 +1679,69 @@
     const cap = saturation(rgbToHexCss(rep)) > VIVID_SURFACE_SAT ? SURFACE_CAP_VIVID : SURFACE_CAP;
     if (!blind && Lmax <= cap) return false;
 
+    /* ── GREY / WHITE PANES ON A REPAINT SITE: DIAGNOSED, NOT FIXED ───────────
+       (FIVE attempts now. #5 is recorded below with its measurement — do not
+       retry any of these without reading it first.)
+       Mike, 2026-12-04: Chromium showed "tags pane black text on white
+       background, wardrobe pane gray background with mostly black text"; earlier
+       "a lot of gray background where black used to be."
+
+       CAUSE (measured on carlyletheassolutions.com/wardrobe, cr-repaint):
+       divItemsContainer, divBrandsContainer, divTagsContainer and
+       dlgNewVersion-wnd render rgb(149,149,149) L 0.301 — pure WHITE scaled to
+       SURFACE_CAP. Panels the surface normaliser owns are correctly
+       rgb(28,31,38) L 0.014, so the page is near-black panes plus grey slabs.
+       Everything else follows: cyan (L 0.281) scores 0.95:1 on L 0.301, so the
+       ink engine can only pick black — the "mostly black, some white" text.
+
+       It is an ORDERING trap. The repainter claims near-WHITE fills (lum >=
+       0.75) and gives them the app's dark surface; this pass runs first and
+       turns white into L 0.301, which is no longer near-white, so the repainter
+       walks past the slab it should have owned.
+
+       ⚠ THREE ATTEMPTS AT FIXING THIS HAVE FAILED, ALL THE SAME WAY. Do not
+       retry them blind:
+         1. Retract the ceiling pass's inline ink so the accent rule can paint
+            -> livelock (release -> re-write -> mutation -> release).
+         2. `return false` here for colourless fills on cr-repaint, handing them
+            to the repainter -> livelock. MEASURED with a CPU probe, not guessed:
+            one renderer gained 10.8s of CPU in 8s wall (>100% of a core) while
+            every other Chrome process stayed idle, and Runtime.evaluate stopped
+            returning entirely.
+         3. Same guard, second run, longer timeouts -> same livelock.
+       Every failure comes from two passes owning one property. The fix that
+       would work is NOT "this pass stands down" but "this pass paints the app's
+       dark surface instead of a grey", so it remains the only writer.
+
+       ⚠ ATTEMPT #5 (2026-12-04) TRIED EXACTLY THAT AND STILL FROZE THE BROWSER.
+       What was done: on a repaint site the neutral ceiling dropped 0.30 -> 0.014,
+       i.e. this pass wrote rgb(31,31,31) instead of rgb(149,149,149) — the
+       app's own surface luminance. The two-writer loop was RULED OUT in advance
+       and correctly: the normaliser's pass-1 rule is `lum(b) < 0.75 -> continue`,
+       so a fill at L 0.014 is never selected by it, and this pass's own guard
+       (`Lmax <= cap`) skips it next sweep. It was proven on a fixture first:
+       panes L 0.0137, item ink accent 5.2:1, borders dark, mutation count flat
+       at 46 over 3.1 s, vivid button kept its hue.
+       It still froze the live app (111,709 nodes): measured one renderer at
+       106.3% of a core, 3.1 GB RSS, other Chrome processes idle — the same
+       fingerprint as attempts 1-3.
+
+       THE LESSON IS ABOUT CLAIM SET, NOT ABOUT WRITERS. Lowering the ceiling
+       does not change who writes, but it changes HOW MUCH: every fill between
+       L 0.014 and L 0.30 that was previously "already dim enough" now qualifies
+       for a write, plus a label pass, plus a relabel re-run on every sweep. On a
+       108k-element app that is thousands of new surfaces entering the pipeline
+       per pass, each with two getComputedStyle reads plus a contrast search over
+       the ink candidates. The fixture had four surfaces, so it could not show
+       this. A fixture that does not scale cannot test a cost problem — that is
+       the real reason it passed and the app died.
+       IF THIS IS EVER FINISHED: the fix must keep the claim set IDENTICAL (same
+       elements, same count) and change only the value written, and it must be
+       measured on a page with the app's real node count and a per-pass duration
+       budget, not on a four-element fixture. Fixtures prove logic; only scale
+       proves cost. */
+
+
     let target;
     /* PRECEDENCE: gradient, then flat, then photo. A small square icon button
        carries BOTH a white background-color and a background-image url; testing
@@ -1778,6 +1913,29 @@
   const IMG_DIM = 0.82;
   const IMG_MIN_AREA = 2500;
   const IMG_ATTR = 'data-dm-imgdim';
+  /* THE DIM MUST FOLLOW THE PARITY ABOVE THE IMAGE, NOT COPY THE FILTER WE SEE
+     (1.3.2). Mike, 2026-12-05: "some of the images … are being inverted" on
+     aliexpress.us/item/…: measured with img-parity.js, 104 of 105 <img> sat at
+     net 2 (correct) and ONE — img.price-default--bannerSlogan--aLiCN5o, the
+     price-banner slogan — sat at net 3, i.e. a film negative.
+
+     Cause is an ordering interaction, not a bad threshold. This pass used to
+     append `brightness()` to whatever filter the image already computed, which
+     at that moment was content.css's own `invert(1)`; it wrote the pair INLINE
+     with !important. The banner's container is later marked
+     `data-cr-bgphoto="1"`, whose CSS is `[data-cr-bgphoto="1"] img{filter:none
+     !important}` — and a stylesheet !important can never beat an INLINE
+     !important. So the page's invert (1) + the restored container's counter-
+     invert (1) + our pinned img invert (1) = 3. The image was correct for the
+     instant we wrote it and wrong from the moment its parent was restored, and
+     nothing re-asked.
+
+     So ask the question that cannot go stale: the parity ABOVE this image. Odd
+     means the page invert still reaches it and it needs its own counter-invert;
+     even means a restored ancestor already cancelled it and any invert we add is
+     the third one. The marker then records the parity it was written for, so a
+     later pass that finds the parent restored rewrites the filter instead of
+     trusting a number from before the restore existed. */
   function dimPhotos(scope) {
     const start = scope || document.body;
     if (!start || start.nodeType !== 1) return 0;
@@ -1785,16 +1943,27 @@
     let n = 0;
     for (let i = 0; i < imgs.length && i < 400; i++) {
       const img = imgs[i];
-      if (img.getAttribute(IMG_ATTR)) continue;
+      let outer = 0;
+      try { outer = invertDepth(img.parentElement); } catch (e) { continue; }
+      const marked = img.getAttribute(IMG_ATTR);
+      if (marked !== null) {
+        if (String(outer) === marked) continue;         // written for this parity: still right
+        try { restoreBase(img, 'filter', IMG_BASE); } catch (e) {}
+        try { img.removeAttribute(IMG_ATTR); } catch (e) {}
+      }
       const r = img.getBoundingClientRect();
       if (r.width * r.height < IMG_MIN_AREA) continue;
-      let f = 'none';
-      try { f = getComputedStyle(img).filter || 'none'; } catch (e) { continue; }
-      const next = (f === 'none' ? '' : f + ' ') + 'brightness(' + IMG_DIM + ')';
+      /* Keep any filter the SITE authored (saturate/hue/blur), drop its/our
+         full inversions -- parity is decided above, not here. */
+      let base = '';
+      try { base = String(getComputedStyle(img).filter || 'none'); } catch (e) { base = 'none'; }
+      base = base === 'none' ? '' : base.replace(/invert\(\s*(?:1|100%)\s*\)/g, '').replace(/\s+/g, ' ').trim();
+      const odd = Math.abs(outer % 2) > 0.01;
+      const next = (odd ? 'invert(1) ' : '') + (base ? base + ' ' : '') + 'brightness(' + IMG_DIM + ')';
       try {
         rememberBase(img, 'filter', IMG_BASE);
         img.style.setProperty('filter', next, 'important');
-        img.setAttribute(IMG_ATTR, '1');
+        img.setAttribute(IMG_ATTR, String(outer));
         n++;
       } catch (e) {}
     }
@@ -2001,7 +2170,14 @@
        (natively dark, auto-dark correctly backs out): 20 tagged elements, 0
        painted. */
     const de = document.documentElement;
-    if (de && !de.classList.contains('cr-dark') && !de.classList.contains('cr-frame-dark')) {
+    /* `.cr-repaint` too (1.3.1): the repaint engine darkens with our own colours,
+       so the accent is just as applicable there, and without it every lifted
+       near-white stays white. `.cr-ink` (1.3.3) is the natively-dark case: the
+       page keeps its own paint, but its white/grey ink is exactly the ink this
+       sweep exists to replace — afuncan.com above was left with 20 tagged and 0
+       painted precisely because there was no class to sweep under. */
+    if (de && !de.classList.contains('cr-dark') && !de.classList.contains('cr-frame-dark')
+        && !de.classList.contains('cr-repaint') && !de.classList.contains('cr-ink')) {
       if (!scope) clearStaleTones(new Set());
       return 0;
     }
@@ -2025,6 +2201,19 @@
        in document order, so the parent was always tagged first). */
     const plan = [];
     let tagged = 0;
+    /* INK-ONLY PAGES KEEP THEIR COLOUR LANGUAGE (1.3.3). On an inverted page the
+       glare rule earns its keep — the plate is black afterwards, so bright
+       saturated ink really is the loudest thing in view. On a page that already
+       ships its own dark theme the plate is the SITE's, its blue links were
+       chosen for contrast against it, and repainting them destroys the only cue
+       that separates a link from body text. Measured on the Casimir SERP: with
+       glare included, 197 of 197 text elements took the accent and the page read
+       as one flat teal wall (screenshot-checked). So on `cr-ink` the master
+       palette takes NEUTRAL ink only (white/grey, the same test the name
+       "palette" implies) and leaves saturated ink alone. A rule the user saved
+       on purpose still overrides — that is an explicit edit, not a guess. */
+    const inkOnly = !!document.documentElement
+      && document.documentElement.classList.contains('cr-ink');
     for (let i = 0; i < all.length; i++) {
       const el = all[i];
       if (el.id === ROOT_ID || !ownsText(el)) continue;
@@ -2043,6 +2232,9 @@
       for (let j = rules.length - 1; j >= 0; j--) {
         const r = rules[j];
         if (!(r.match === 'color' ? sameHex(r.from, base) : inkNeedsAccent(base))) continue;
+        /* the master palette takes neutral ink only on an ink-only page — see
+           the block above the loop for the measurement behind this */
+        if (r.def && inkOnly && !inkIsLightBroad(base)) continue;
         /* The master palette is applied to sites nobody inspected, so it carries
            a guard the user's own rules never needed: ink sitting on a bright or
            saturated plate keeps its colour (cyan-on-blue kills a button). */
@@ -2055,6 +2247,17 @@
     for (let i = 0; i < plan.length; i++) {
       const el = plan[i][0], want = plan[i][1];
       const has = el.getAttribute(TONE_ATTR);
+      /* DO NOT retract our own inline ink here (tried 2026-12-04, REVERTED).
+         Releasing it so the tone rule could paint looked right in isolation and
+         LIVELOCKED the page: the brightness-ceiling label pass re-writes a light
+         ink whenever contrast against the capped plate is under 4.5:1, so
+         release -> re-write -> attribute mutation -> sweep -> release spins the
+         main thread forever. carlyletheassolutions.com/wardrobe stopped
+         responding to Runtime.evaluate entirely, which is what "broken in
+         Chromium" looked like from outside.
+         LASTING LESSON: two subsystems must never both own one element's ink.
+         The accent has to be expressed where that ink is WRITTEN (so one pass
+         makes one decision), not by deleting another pass's write. */
       if (want) { if (has !== want) el.setAttribute(TONE_ATTR, want); }
       else if (has) el.removeAttribute(TONE_ATTR);
     }
@@ -2157,6 +2360,8 @@
   function coverage() {
     const all = Array.prototype.slice.call(
       document.body ? document.body.querySelectorAll('*') : [], 0, 8000);
+    const inkOnlyPage = !!(document.documentElement
+      && document.documentElement.classList.contains('cr-ink'));
     let total = 0, done = 0, gradient = 0, svg = 0;
     for (let i = 0; i < all.length; i++) {
       const el = all[i];
@@ -2176,6 +2381,11 @@
          rule that DID tag such an element still counts, because that was asked
          for explicitly. */
       if (accentOn && !el.hasAttribute(TONE_ATTR) && plateLoud(el)) continue;
+      /* Same accounting as sweepTone on an ink-only page (1.3.3): saturated ink
+         there is the site's own colour language, which the master palette now
+         declines on purpose. Counting it as outstanding work made the panel nag
+         about links it had just decided to leave blue. */
+      if (accentOn && inkOnlyPage && !el.hasAttribute(TONE_ATTR) && !inkIsLightBroad(base)) continue;
       total++;
       if (el.hasAttribute(TONE_ATTR)) { done++; if (isSvgText(el)) svg++; }
     }

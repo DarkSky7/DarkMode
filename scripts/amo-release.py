@@ -388,21 +388,31 @@ def _bump_version(part, dry):
         return cur, new
     open(mp, "w", encoding="utf-8").write(
         raw.replace('"version": "%s"' % cur, '"version": "%s"' % new, 1))
-    # popup.js and content.js both carry `const VERSION = '<x>'`; regex, not a
-    # literal replace, so a stale value gets corrected instead of silently kept.
+    # content.js carries `const VERSION = '<x>'`; regex, not a literal replace, so
+    # a stale value gets corrected instead of silently kept. popup.js USED to carry
+    # one and now derives it from the manifest (`chrome.runtime.getManifest()`),
+    # which is strictly better — but this function insisted on the literal and
+    # aborted mid-bump on 2026-12-02, leaving manifest.json at 1.3.3 and content.js
+    # at 1.3.2. So: rewrite the marker wherever it exists, and judge success only
+    # on the files that actually carry one.
+    bumped = []
     for fn in ("popup.js", "content.js"):
         p = os.path.join(ROOT, fn)
         src = open(p, encoding="utf-8").read()
         dst = re.sub(r"const VERSION = '[^']*'", "const VERSION = '%s'" % new, src, count=1)
         if dst == src:
-            print("ERROR: no VERSION line in %s" % fn)
-            return cur, new
+            if "const VERSION = '" in src:
+                print("ERROR: stale VERSION line in %s could not be rewritten" % fn)
+                return cur, new
+            continue                      # derives its version — nothing to bump
         open(p, "w", encoding="utf-8").write(dst)
-    for fn in ("manifest.json", "popup.js", "content.js"):
+        bumped.append(fn)
+    for fn in ["manifest.json"] + bumped:
         if new not in open(os.path.join(ROOT, fn), encoding="utf-8").read():
             print("ERROR: %s does not carry version %s after bump" % (fn, new))
             sys.exit(3)
-    print("bumped %s -> %s (manifest.json + popup.js + content.js)" % (cur, new))
+    print("bumped %s -> %s (manifest.json%s)"
+          % (cur, new, "".join(" + " + f for f in bumped)))
     return cur, new
 
 

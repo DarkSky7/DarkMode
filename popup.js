@@ -23,6 +23,21 @@ function hostOf(tab) {
   try { return new URL(tab.url).hostname.replace(/^www\./, ''); } catch (e) { return ''; }
 }
 
+/* A SUBDOMAIN IS THE SAME SITE (1.3.2) — must match content.js mapEntry(), or
+   the popup disagrees with the page it is describing: on aliexpress.us the
+   extension could be dark (entry for `aliexpress.us`, page on
+   `us.aliexpress.com`) while this checkbox said "not remembered". Read paths
+   only; writes still key the exact host that was toggled. */
+function siteEntry(map, h) {
+  if (!map || typeof map !== 'object') return undefined;
+  if (Object.prototype.hasOwnProperty.call(map, h)) return map[h];
+  for (const key in map) {
+    if (!Object.prototype.hasOwnProperty.call(map, key)) continue;
+    if (h.length > key.length && h.slice(-(key.length + 1)) === '.' + key) return map[key];
+  }
+  return undefined;
+}
+
 async function sendTab(tab, msg) {
   try { return await chrome.tabs.sendMessage(tab.id, msg); }
   catch (e) { return null; } // no content script yet (pre-extension tab, SPA hop)
@@ -89,7 +104,9 @@ function render(stateTab, remembered) {
   if (!stateTab) {
     hint.textContent = 'This page cannot be darkened (browser-internal or store page).';
   } else if (alreadyDark) {
-    hint.textContent = 'This page is already dark (native or another extension) — inverting it would fake the original light look. Use "invert anyway" only if it looks light to you.';
+    hint.textContent = stateTab.ink
+      ? 'This page ships its own dark theme, so the page itself is left alone — the palette is applied to its white/grey text (1.3.3). "Invert anyway" would fake the original light look.'
+      : 'This page is already dark (native or another extension) — inverting it would fake the original light look. Use "invert anyway" only if it looks light to you.';
   } else if (!dark) {
     hint.textContent = state.auto
       ? 'Auto-dark is on, but you switched this site off at some point.'
@@ -115,7 +132,7 @@ function renderRemember() {
     bb.textContent = host || 'this site';
     remLabel.appendChild(bb);
     remLabel.appendChild(document.createTextNode(' light (never auto-dark)'));
-    remChk.checked = !!state.lightHosts[host];
+    remChk.checked = !!siteEntry(state.lightHosts, host);
     remNote.textContent = 'Auto-dark never touches this site again. Uncheck to let it come back.';
   } else {
     remLabel.textContent = '';   // no innerHTML anywhere: AMO flags it and Trusted Types sites need it gone
@@ -123,7 +140,7 @@ function renderRemember() {
     const bb = document.createElement('b');
     bb.textContent = host || 'this site';
     remLabel.appendChild(bb);
-    remChk.checked = !!state.darkHosts[host];
+    remChk.checked = !!siteEntry(state.darkHosts, host);
     remNote.textContent = 'Will auto-darken on future visits. Uncheck to stop.';
   }
 }
@@ -162,7 +179,7 @@ async function refresh() {
   renderRemember();
   if (!host) { render(null, false); return; }
   const st = await askTab(tab, { type: 'dmGetState' });
-  const remembered = state.auto ? !!state.lightHosts[host] : !!state.darkHosts[host];
+  const remembered = state.auto ? !!siteEntry(state.lightHosts, host) : !!siteEntry(state.darkHosts, host);
   render(st, remembered);
 }
 
