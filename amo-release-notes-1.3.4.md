@@ -114,6 +114,19 @@ developer.mozilla.org   no engine class — its own dark theme, not inverted
 news.ycombinator.com    cr-dark invert(1) — a light table page still inverts
 ```
 
+And the guard is now a harness, not a claim — `scripts/tone-guard-verify.mjs`
+loads the real extension in a throwaway browser against two local fixtures:
+
+```
+PASS  A dark frame + light reading plate -> inverted        class="cr-dark" filter=invert(1)
+PASS  B dark page + white modal -> left native (ink only)   class="cr-ink"  filter=none
+```
+
+B is the case the plate measurement WANTS to call light — 15 of 20 sample points
+sit inside the dialog. Only `textShare` separates them (0.004 against 1.00 in A),
+so a widened gate shows up here as a failure rather than on Mike's next dark site.
+
+
 ## Known, left alone on purpose
 
 - **Illustrations with tonal mid content** (`icon8.png`: paper 0.479, mid 0.457)
