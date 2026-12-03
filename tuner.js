@@ -1839,7 +1839,29 @@
        the only safe edit is none. content.js publishes the measurement. */
     const gm = el.getAttribute('data-cr-bgmean');
     const gc = Number(el.getAttribute('data-cr-bgcov'));
-    if (gm !== null && gm !== '' && isFinite(gc) && gc >= 0.9) return 0;
+    if (gm !== null && gm !== '' && isFinite(gc) && gc >= 0.9) {
+      /* A LATE MEASUREMENT MUST RELEASE AN EARLY GUESS (1.3.4). The cap pass runs
+         long before content.js has fetched and measured the plate, so a panel
+         that later turns out to be an image panel was scored against
+         background-color — a colour no pixel of it shows. Returning here alone
+         leaves that guess standing, and the tag says it is ours so nothing ever
+         re-asks. Measured on pi.math.cornell.edu/…/arbitrage.html: the #tangent
+         callout carries bgmean 0.918 / bgcov 1.000 and its two bold terms were
+         pinned at written rgb(255,255,255), which the page invert renders BLACK
+         on the now-dark plate — measured as a single-colour #000000 region,
+         i.e. two invisible words in a paragraph about arbitrage.
+         So release the writes we no longer stand behind, exactly as the island
+         branch above does. The site's own ink/plate pair is correct once the
+         invert flips both together, which is the 1.2.0 lesson. */
+      const stale = el.querySelectorAll('[' + LABEL_ATTR + ']');
+      for (let k = 0; k < stale.length && k < 60; k++) {
+        restoreBase(stale[k], 'color', LABEL_BASE_COLOR);
+        restoreBase(stale[k], '-webkit-text-fill-color', LABEL_BASE_FILL);
+        restoreBase(stale[k], 'fill', LABEL_BASE_SVG);
+        stale[k].removeAttribute(LABEL_ATTR);
+      }
+      return 0;
+    }
     let written = 0;
     const kids = el.querySelectorAll('*');
     for (let i = 0; i < kids.length && i < 60; i++) {
@@ -1943,6 +1965,16 @@
     let n = 0;
     for (let i = 0; i < imgs.length && i < 400; i++) {
       const img = imgs[i];
+      /* INK-ON-PAPER ARTWORK IS NOT A PHOTOGRAPH (1.3.4). Its parity belongs to
+         content.css (`img[data-cr-inkart="1"]{filter:none}` — net invert 1, so
+         white paper becomes a dark plate with light type), and any inline
+         `!important` we write here would outrank that rule and undo it. Write
+         nothing, and release the claim if a previous sweep made one. */
+      if (img.getAttribute('data-cr-inkart') === '1') {
+        try { restoreBase(img, 'filter', IMG_BASE); } catch (e) {}
+        try { img.removeAttribute(IMG_ATTR); } catch (e) {}
+        continue;
+      }
       let outer = 0;
       try { outer = invertDepth(img.parentElement); } catch (e) { continue; }
       const marked = img.getAttribute(IMG_ATTR);

@@ -9,7 +9,7 @@
    content.css and do nothing until the class exists. */
 (function () {
   'use strict';
-  const VERSION = '1.3.3';
+  const VERSION = '1.3.4';
   const HOST = location.hostname.replace(/^www\./, '');
 
   if (window.top !== window) return; // frames: parent handles the page
@@ -47,6 +47,7 @@
   const MEDIA_TAGS = /^(IMG|VIDEO|CANVAS|SVG|PICTURE|IFRAME|OBJECT|EMBED)$/;
   const repaintStarted = { done: false };
   const bgPhotoStarted = { done: false };
+  const inkArtStarted = { done: false };
   const shadowMedia = { done: false };
 
   /* ── REPAINT LIST — sites where the invert is the WRONG TOOL but the site
@@ -167,7 +168,7 @@
     document.documentElement.classList.add(OWN_KEY);
     startClassGuard();
     if (ENGINE === 'repaint') startSurfaceRepaint();
-    else startBgPhotoFix();
+    else { startBgPhotoFix(); startInkArtFix(); }
     startShadowMediaFix();    // media inside shadow roots: page CSS cannot reach it
     /* The palette sweep (tuner.js) is gated on this class, so it has to be told
        when the class appears or disappears — otherwise "darken this page" now
@@ -827,6 +828,192 @@
     } catch (e) {}
   }
 
+  /* ── THE IMAGE MEASURER IS MODULE-SCOPED (1.3.4) ────────────────────────
+     It was written inside startBgPhotoFix() because the background-plate pass
+     was its first and only caller. The ink-art pass (startInkArtFix) needs the
+     same measurement and the same url -> stats cache: two measurers would
+     fetch every image twice and could disagree about the same file. Moving it
+     out is a scope change only — the maths and the thresholds are untouched. */
+  const bgStats = new Map();   // url -> Promise<{sat} | null>
+
+  function imageColourfulness(url) {
+    if (bgStats.has(url)) return bgStats.get(url);
+    const p = fetch(url, { credentials: 'omit' })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.blob(); })
+      .then(function (b) { return createImageBitmap(b); })
+      .then(function (bm) {
+        const W = 16, H = 16;
+        const cx = new OffscreenCanvas(W, H).getContext('2d', { willReadFrequently: true });
+        cx.drawImage(bm, 0, 0, W, H);
+        const d = cx.getImageData(0, 0, W, H).data;
+        let sat = 0, n = 0, minL = 1, maxL = 0, sumL = 0;
+        const buckets = new Set();
+        /* CHROMA PAIRS (1.3.1): how many distinct HUE relationships the sample
+           spans, independent of how light or dark it is. A photograph or a
+           printed pattern crosses several; a two-tone glyph, a flat plate and
+           a greyscale antialias ramp all collapse to one or two. This is the
+           test that separates "a picture" from "UI furniture painted in
+           colour", and unlike mean saturation it does not care whether the
+           picture happens to be muted. */
+        const chroma = new Set();
+        for (let i = 0; i < d.length; i += 4) {
+          if (d[i + 3] < 40) continue;
+          const r = d[i] / 255, g = d[i + 1] / 255, bl = d[i + 2] / 255;
+          const hi = Math.max(r, g, bl), lo = Math.min(r, g, bl);
+          sat += hi === 0 ? 0 : (hi - lo) / hi;
+          /* A photograph spreads over many colours and a wide luminance range;
+             flat UI art (a plate, a badge, a glyph on a solid) uses a handful.
+             This is what lets SMALL backgrounds be judged: size alone cannot
+             tell an 80x80 product thumbnail from an 80x80 icon. */
+          buckets.add(((d[i] >> 3) << 10) | ((d[i + 1] >> 3) << 5) | (d[i + 2] >> 3));
+          chroma.add((((d[i] - d[i + 1] + 255) >> 3) << 6) | (((d[i + 1] - d[i + 2] + 255) >> 3)));
+          const l = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+          if (l < minL) minL = l;
+          if (l > maxL) maxL = l;
+          sumL += l;
+          n++;
+        }
+        /* ── INK-ON-PAPER ARTWORK, SAMPLED PROPERLY (1.3.4) ─────────────────
+           The 16x16 sample above is tuned for "is there a picture here", and a
+           line of black type on white paper reads as a PHOTO by its maths
+           (spread 0.35+, distinct 8+) — which is exactly backwards for a page
+           rendering its equations as bitmaps. Deciding that needs a finer
+           sample and a different question: is this image two-tone with almost
+           nothing in between, or does it spread across the mid tones like a
+           photograph?
+
+           Measured through this same maths on the Cornell arbitrage page
+           (F:/tmp/darkmode-cornell/calibrate.py), 64x64:
+             ts1.png (equation)  paper 0.725  ink 0.001  mid 0.274  -> artwork
+             sf.png  (equation)  paper 0.875  ink 0.002  mid 0.123  -> artwork
+             corner.jpg (curl)   paper 0.768  ink 0.217  mid 0.016  -> artwork
+             greyscale PHOTO     paper 0.099  ink 0.724  mid 0.177  -> photo
+             icon8.png (pen/paper illustration) mid 0.457        -> leave alone
+           A photograph is never this polarised: even a flat white studio sweep
+           lands its subject in the mid band, and a black-and-white photograph
+           spends most of its pixels between the two rails. */
+        let paper = 0, inkDark = 0, midTone = 0, opaque64 = 0;
+        try {
+          const W2 = 64, H2 = 64;
+          const cx2 = new OffscreenCanvas(W2, H2).getContext('2d', { willReadFrequently: true });
+          cx2.drawImage(bm, 0, 0, W2, H2);
+          const d2 = cx2.getImageData(0, 0, W2, H2).data;
+          for (let i2 = 0; i2 < d2.length; i2 += 4) {
+            if (d2[i2 + 3] < 40) continue;
+            opaque64++;
+            const l2 = (0.2126 * d2[i2] + 0.7152 * d2[i2 + 1] + 0.0722 * d2[i2 + 2]) / 255;
+            if (l2 >= 0.80) paper++;
+            else if (l2 <= 0.35) inkDark++;
+            else midTone++;
+          }
+        } catch (e) { opaque64 = 0; }
+        const pFrac = opaque64 ? paper / opaque64 : 1;
+        const iFrac = opaque64 ? inkDark / opaque64 : 0;
+        const mFrac = opaque64 ? midTone / opaque64 : 1;
+        if (bm.close) bm.close();
+        const s = n ? sat / n : 0;
+        const distinct = buckets.size;
+        const spread = n ? maxL - minL : 0;
+        const meanL = n ? sumL / n : 0;
+        const coverage = n / (W * H);          // opaque fraction of the sample
+        /* Two different things are worth restoring, and size cannot tell
+           either of them from UI furniture:
+
+           PHOTO     MIXED tonal content -- wide luminance spread plus enough
+                     distinct colour buckets to be a real image. NOT a
+                     saturation test: mean saturation is dominated by the
+                     background, and measured on the live AliExpress order page
+                     a gold fitting on white scored sat 0.0055 while spreading
+                     over 21 colour buckets and 0.965 luminance. Every product
+                     photo on a white sweep reads as "flat plate" under a mean,
+                     so the mean was the bug (1.0.26).
+           LIGHT ART coverage well under 1 (it was cut out of its background),
+                     mostly light ink, with real tonal structure -- a WORDMARK.
+                     The AliExpress header logo is exactly this: 156x40,
+                     saturation 0.085, 6 colour buckets, spread 0.685, and it
+                     renders as a dark smudge under the page filter. A white
+                     dial disc (the Ambient Weather bug) is OPAQUE, so coverage
+                     1.0 keeps it out; a dark glyph stays out on tone. */
+        /* Cut out of its background (coverage < 1) and mostly light ink. Under
+           the page filter that ink turns dark and disappears into the dark
+           page, so it must be given back its colours. Two guards keep the
+           dial lesson: an OPAQUE plate has coverage 1.0 and never qualifies,
+           and a dark glyph (meanL low) is left to invert, which is what makes
+           it readable. No distinct/spread requirement here on purpose -- a
+           pure white glyph on transparency has spread 0 and still needs
+           restoring. */
+        const lightArt = coverage >= 0.08 && coverage <= 0.85 && meanL >= 0.5;
+        /* PATTERN (1.3.1) — an OPAQUE raster that is a PICTURE rather than a
+           fill. A repeating fabric or wallpaper tile is tonally EVEN BY
+           CONSTRUCTION (that is what makes it repeat without a seam), so the
+           `photo` test's demand for spread >= 0.35 can never describe one.
+
+           A saturation floor was tried and REJECTED on measurement: three
+           visible chips on the measured page are genuinely muted fabrics —
+           `44327.zoom.jpg` distinct 29, coverage 1.0, sat 0.096 — and sat
+           0.15 excluded them. Muted is not the same as flat.
+
+           Three independent conditions describe "a texture", and each is doing
+           separate work. Measured, with synthetic controls built through this
+           same maths:
+
+             condition            fabric 44323   white plate + dark glyph   grey ramp
+             distinct >= 20              25               13                  16
+             chroma  >= 2                 2                1                   1
+             spread  <= 0.60          0.249             ~0.8                ~1.0
+
+           * `distinct` — a picture spans many colour buckets.
+           * `chroma`  — it crosses more than one hue relationship. This is
+             what refuses greyscale artwork of any tone (chroma 1), including
+             the Ambient Weather white dial disc.
+           * `spread <= 0.60` — a TEXTURE is tonally COMPACT, while a glyph on
+             a plate is bimodal (ink and plate at opposite ends). This is the
+             mirror of `photo`, which demands a WIDE spread; between them the
+             two cover both extremes and leave the middle to UI furniture.
+
+           Restoring a low-contrast coloured glyph on a pale plate remains
+           possible in principle; `hadText` still vetoes every element that
+           carries visible text, which is the case that actually bites. */
+        const pattern = coverage >= 0.85 && distinct >= 20 &&
+                        chroma.size >= 2 && spread <= 0.60;
+        /* THE INK-ART VERDICT (1.3.4) — computed here, after meanL/coverage/
+           chroma exist. Declared in the same order as the rest of this maths:
+           a first attempt sat above them and every measurement threw
+           ReferenceError into the .catch below, which returns null, which the
+           pass reads as 'unmeasurable'. Silent, and it looked like a CORS
+           failure. */
+        /* PAPER: an opaque plate that is mostly near-white carrying dark glyphs.
+           `chroma <= 2` keeps colour artwork out (a yellow menu plate, the
+           tangent callout) — those are UI, and inverting them is the page
+           filter's job, not a restore. */
+        const paperArt = coverage >= 0.90 && meanL >= 0.62 && chroma.size <= 2 &&
+                         pFrac >= 0.55 && mFrac <= 0.30 && iFrac >= 0.002;
+        /* CUT-OUT INK: transparency carries the shape and EVERY opaque pixel is
+           dark — the gm.png binomial tree is 90% transparent and its opaque
+           remainder is entirely black and red lines, labels and dots. Nothing
+           is left of it at true colour on a dark page but invisible black type.
+           The mid-tone ceiling is what refuses a dark product photograph cut
+           out of its background, which is the case this must never flip. */
+        const cutInk = coverage >= 0.02 && coverage <= 0.85 && iFrac >= 0.50 &&
+                       mFrac <= 0.15 && pFrac <= 0.10;
+        const inkArt = paperArt || cutInk;
+
+        return { sat: s, distinct: distinct, spread: spread, meanL: meanL,
+                 coverage: coverage, lightArt: lightArt, pattern: pattern,
+                 chroma: chroma.size,
+                 paper: pFrac, inkFrac: iFrac, mid: mFrac, inkArt: inkArt,
+                 photo: spread >= 0.35 && distinct >= 8 };
+      })
+      .catch(function (e) {
+        try { console.warn('[DarkMode] background image unmeasured, left inverted:', url, e && e.message); } catch (_) {}
+        return null;
+      });
+    bgStats.set(url, p);
+    return p;
+  }
+  /* read-only handle for scripts/probe-bg-skipped.js: same cache, same maths. */
+  try { window.__crImgStats = imageColourfulness; } catch (e) {}
+
   function startBgPhotoFix() {
     if (bgPhotoStarted.done) return;
     bgPhotoStarted.done = true;
@@ -853,125 +1040,6 @@
          unmeasurable is left inverted and warned about, never silently restored.
        ─────────────────────────────────────────────────────────────────────── */
 
-    const bgStats = new Map();   // url -> Promise<{sat} | null>
-
-    function imageColourfulness(url) {
-      if (bgStats.has(url)) return bgStats.get(url);
-      const p = fetch(url, { credentials: 'omit' })
-        .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.blob(); })
-        .then(function (b) { return createImageBitmap(b); })
-        .then(function (bm) {
-          const W = 16, H = 16;
-          const cx = new OffscreenCanvas(W, H).getContext('2d', { willReadFrequently: true });
-          cx.drawImage(bm, 0, 0, W, H);
-          const d = cx.getImageData(0, 0, W, H).data;
-          let sat = 0, n = 0, minL = 1, maxL = 0, sumL = 0;
-          const buckets = new Set();
-          /* CHROMA PAIRS (1.3.1): how many distinct HUE relationships the sample
-             spans, independent of how light or dark it is. A photograph or a
-             printed pattern crosses several; a two-tone glyph, a flat plate and
-             a greyscale antialias ramp all collapse to one or two. This is the
-             test that separates "a picture" from "UI furniture painted in
-             colour", and unlike mean saturation it does not care whether the
-             picture happens to be muted. */
-          const chroma = new Set();
-          for (let i = 0; i < d.length; i += 4) {
-            if (d[i + 3] < 40) continue;
-            const r = d[i] / 255, g = d[i + 1] / 255, bl = d[i + 2] / 255;
-            const hi = Math.max(r, g, bl), lo = Math.min(r, g, bl);
-            sat += hi === 0 ? 0 : (hi - lo) / hi;
-            /* A photograph spreads over many colours and a wide luminance range;
-               flat UI art (a plate, a badge, a glyph on a solid) uses a handful.
-               This is what lets SMALL backgrounds be judged: size alone cannot
-               tell an 80x80 product thumbnail from an 80x80 icon. */
-            buckets.add(((d[i] >> 3) << 10) | ((d[i + 1] >> 3) << 5) | (d[i + 2] >> 3));
-            chroma.add((((d[i] - d[i + 1] + 255) >> 3) << 6) | (((d[i + 1] - d[i + 2] + 255) >> 3)));
-            const l = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
-            if (l < minL) minL = l;
-            if (l > maxL) maxL = l;
-            sumL += l;
-            n++;
-          }
-          if (bm.close) bm.close();
-          const s = n ? sat / n : 0;
-          const distinct = buckets.size;
-          const spread = n ? maxL - minL : 0;
-          const meanL = n ? sumL / n : 0;
-          const coverage = n / (W * H);          // opaque fraction of the sample
-          /* Two different things are worth restoring, and size cannot tell
-             either of them from UI furniture:
-
-             PHOTO     MIXED tonal content -- wide luminance spread plus enough
-                       distinct colour buckets to be a real image. NOT a
-                       saturation test: mean saturation is dominated by the
-                       background, and measured on the live AliExpress order page
-                       a gold fitting on white scored sat 0.0055 while spreading
-                       over 21 colour buckets and 0.965 luminance. Every product
-                       photo on a white sweep reads as "flat plate" under a mean,
-                       so the mean was the bug (1.0.26).
-             LIGHT ART coverage well under 1 (it was cut out of its background),
-                       mostly light ink, with real tonal structure -- a WORDMARK.
-                       The AliExpress header logo is exactly this: 156x40,
-                       saturation 0.085, 6 colour buckets, spread 0.685, and it
-                       renders as a dark smudge under the page filter. A white
-                       dial disc (the Ambient Weather bug) is OPAQUE, so coverage
-                       1.0 keeps it out; a dark glyph stays out on tone. */
-          /* Cut out of its background (coverage < 1) and mostly light ink. Under
-             the page filter that ink turns dark and disappears into the dark
-             page, so it must be given back its colours. Two guards keep the
-             dial lesson: an OPAQUE plate has coverage 1.0 and never qualifies,
-             and a dark glyph (meanL low) is left to invert, which is what makes
-             it readable. No distinct/spread requirement here on purpose -- a
-             pure white glyph on transparency has spread 0 and still needs
-             restoring. */
-          const lightArt = coverage >= 0.08 && coverage <= 0.85 && meanL >= 0.5;
-          /* PATTERN (1.3.1) — an OPAQUE raster that is a PICTURE rather than a
-             fill. A repeating fabric or wallpaper tile is tonally EVEN BY
-             CONSTRUCTION (that is what makes it repeat without a seam), so the
-             `photo` test's demand for spread >= 0.35 can never describe one.
-
-             A saturation floor was tried and REJECTED on measurement: three
-             visible chips on the measured page are genuinely muted fabrics —
-             `44327.zoom.jpg` distinct 29, coverage 1.0, sat 0.096 — and sat
-             0.15 excluded them. Muted is not the same as flat.
-
-             Three independent conditions describe "a texture", and each is doing
-             separate work. Measured, with synthetic controls built through this
-             same maths:
-
-               condition            fabric 44323   white plate + dark glyph   grey ramp
-               distinct >= 20              25               13                  16
-               chroma  >= 2                 2                1                   1
-               spread  <= 0.60          0.249             ~0.8                ~1.0
-
-             * `distinct` — a picture spans many colour buckets.
-             * `chroma`  — it crosses more than one hue relationship. This is
-               what refuses greyscale artwork of any tone (chroma 1), including
-               the Ambient Weather white dial disc.
-             * `spread <= 0.60` — a TEXTURE is tonally COMPACT, while a glyph on
-               a plate is bimodal (ink and plate at opposite ends). This is the
-               mirror of `photo`, which demands a WIDE spread; between them the
-               two cover both extremes and leave the middle to UI furniture.
-
-             Restoring a low-contrast coloured glyph on a pale plate remains
-             possible in principle; `hadText` still vetoes every element that
-             carries visible text, which is the case that actually bites. */
-          const pattern = coverage >= 0.85 && distinct >= 20 &&
-                          chroma.size >= 2 && spread <= 0.60;
-          return { sat: s, distinct: distinct, spread: spread, meanL: meanL,
-                   coverage: coverage, lightArt: lightArt, pattern: pattern,
-                   chroma: chroma.size,
-                   photo: spread >= 0.35 && distinct >= 8 };
-        })
-        .catch(function (e) {
-          try { console.warn('[DarkMode] background image unmeasured, left inverted:', url, e && e.message); } catch (_) {}
-          return null;
-        });
-      bgStats.set(url, p);
-      return p;
-    }
-    /* read-only handle for scripts/probe-bg-skipped.js: same cache, same maths. */
-    try { window.__crImgStats = imageColourfulness; } catch (e) {}
 
     function isVectorArt(bgImage) {
       if (/data:image\/svg\+xml/i.test(bgImage)) return true;
@@ -1321,6 +1389,88 @@
     } catch (e) {}
   }
 
+  /* ── INK-ON-PAPER IMAGES KEEP THE PAGE'S POLARITY (1.3.4) ─────────────────
+     content.css re-inverts every <img> so photographs are not film negatives,
+     and that is right for a photograph and wrong for ARTWORK PAINTED AS A
+     BITMAP. Pages from the 2005-2015 era render their equations as PNGs of
+     black type on white paper; restored to true colour they sit in a darkened
+     page as glaring white slabs. Worse is the cut-out kind: gm.png on the
+     Cornell arbitrage page is a binomial tree at 90% transparency whose opaque
+     remainder is dark, so true colour leaves invisible black type on black.
+
+     For a measured ink-art image the parity is set to net invert 1 — the page
+     filter alone — by cancelling our own re-invert. White paper becomes a dark
+     plate with light type; dark glyphs on transparency become light. The
+     equation then reads in the same polarity as the page around it.
+
+     Classification comes from imageColourfulness()'s inkArt flag, which is a
+     measurement of the image itself, not its filename, size or alt text. Only
+     the FILTER engine is marked: under cr-repaint there is no page filter to
+     ride, and the marker's CSS is gated on html.cr-dark, so marking there would
+     be a claim nothing acts on. */
+  function startInkArtFix() {
+    if (inkArtStarted.done || ENGINE !== 'filter') return;
+    inkArtStarted.done = true;
+    let armed = false;
+
+    function pass() {
+      if (!isDark()) return;
+      const imgs = document.images;
+      let budget = 40;                       // per pass, like the bg pass
+      for (let i = 0; i < imgs.length; i++) {
+        const im = imgs[i];
+        if (im.getAttribute('data-cr-inkart') || im.getAttribute('data-cr-inkart-skip')) continue;
+        /* Inside a restored background photo the subtree is already back at true
+           colour, so the marker would change nothing — and the marker is a
+           parity claim, so it must not be made where it has no effect. */
+        if (im.parentElement && im.parentElement.closest('[data-cr-bgphoto="1"]')) continue;
+        /* An <img> with no intrinsic size has not loaded: `naturalWidth` is 0 and
+           measuring it would burn budget on nothing. A later pass sees it.
+           (Deferred images below the fold are the normal case, which is why the
+           ladder is long.) */
+        if (!im.naturalWidth || !im.naturalHeight) continue;
+        if (im.naturalWidth * im.naturalHeight < 16) continue;   // a 1x1 spacer
+        const src = im.currentSrc || im.src || '';
+        if (!src || src.slice(0, 5) === 'data:') continue;
+        if (budget <= 0) break;
+        budget--;
+        (function (node, url) {
+          imageColourfulness(url).then(function (st) {
+            if (!st) { try { node.setAttribute('data-cr-inkart-skip', '1'); } catch (e) {} return; }
+            if (!st.inkArt) return;
+            try { node.setAttribute('data-cr-inkart', '1'); } catch (e) {}
+            /* THE PHOTO DIMMER PINS ITS FILTER INLINE (1.3.4). tuner.js writes
+               `invert(1) brightness(0.82) !important` straight onto the element,
+               and a stylesheet !important can never beat an inline one — so the
+               parity rule in content.css would be silently dead on exactly the
+               images this pass exists for (every one of them is large enough for
+               the dimmer: measured 470x16 through 499x16 all carried it). Clear
+               its claim and re-sweep, which makes dimPhotos() skip the image
+               (it refuses ink-art now) and hand the parity back to CSS. */
+            try { node.removeAttribute('data-dm-imgdim'); } catch (e) {}
+            try { if (window.__dmResweep) window.__dmResweep(); } catch (e) {}
+          });
+        })(im, src);
+      }
+    }
+
+    function schedule() {
+      if (armed) return;
+      armed = true;
+      setTimeout(function () { armed = false; try { pass(); } catch (e) {} }, 400);
+    }
+
+    try {
+      window.addEventListener('load', schedule);
+      /* childList only: `style` mutations fire constantly on the pages that need
+         this, and a marker we have already made is never invalidated by one. */
+      const mo = new MutationObserver(schedule);
+      mo.observe(document.documentElement, { childList: true, subtree: true });
+      [300, 1200, 2500, 5000, 9000, 15000, 22000, 30000].forEach(function (t) { setTimeout(schedule, t); });
+      schedule();
+    } catch (e) {}
+  }
+
   /* Repaint sites: we supply the darkness, so lift ink page-wide. */
   function startSurfaceRepaint() {
     if (repaintStarted.done) return;
@@ -1388,11 +1538,12 @@
      applied its background is OUR forced #fff, not the page's.
      Fewer than 4 decided points is not evidence, so it abstains ('unknown') and
      the ink fallback still gets its say on a page that genuinely paints nothing. */
-  function plateTone() {
+  function plateSample() {
+    const abstain = function () { return { tone: 'unknown', light: 0, dark: 0, decided: 0, textShare: 0 }; };
     const de = document.documentElement;
-    if (!de || typeof document.elementsFromPoint !== 'function') return 'unknown';
+    if (!de || typeof document.elementsFromPoint !== 'function') return abstain();
     const w = window.innerWidth || 0, h = window.innerHeight || 0;
-    if (w < 80 || h < 80) return 'unknown';
+    if (w < 80 || h < 80) return abstain();
     const parts = function (col) {
       const m = String(col || '').match(/[\d.]+/g);
       if (!m || m.length < 3) return null;
@@ -1417,6 +1568,12 @@
       finally { try { if (saved !== null) el.setAttribute('style', saved); } catch (e) {} }
     }
     let light = 0, dark = 0;
+    /* WHICH ELEMENTS CAST THE LIGHT VOTES (1.3.4). The tone alone cannot tell a
+       dark site with a white modal from a 2008 page that paints a dark FRAME
+       around a white table, and those two must be answered differently. What
+       separates them is who the reader is reading: keep the painters and ask,
+       afterwards, how much of the page's text sits inside them. */
+    const winners = [];
     const COLS = 5, ROWS = 4;
     for (let r = 0; r < ROWS; r++) {
       for (let c = 0; c < COLS; c++) {
@@ -1436,17 +1593,46 @@
           const bg = parts(siteFill(el, cs));
           if (!bg || bg.a < 0.5) continue;                        // see through it
           const l = lumOf(bg);
-          if (l >= 0.55) light++;
+          if (l >= 0.55) { light++; winners.push(el); }
           else if (l <= 0.28) dark++;
           break;                                                  // opaque mid-grey: no vote
         }
       }
     }
     const decided = light + dark;
-    if (decided < 4) return 'unknown';
-    if (light >= decided * 0.6) return 'light';
-    if (dark >= decided * 0.6) return 'dark';
-    return 'unknown';
+    let tone = 'unknown';
+    if (decided >= 4) {
+      if (light >= decided * 0.6) tone = 'light';
+      else if (dark >= decided * 0.6) tone = 'dark';
+    }
+    /* `textShare` is only meaningful for a light reading, and it is the one
+       expensive thing here (innerText forces layout), so it is computed only
+       when there is a light plate to ask about. Element.innerText is the right
+       measure because it is exactly the text a human can see: display:none and
+       unrendered subtrees contribute nothing. Ancestor/descendant pairs are
+       collapsed first, or one big table cell counted twice would inflate the
+       share past 1 and answer a question nobody asked. */
+    let textShare = 0;
+    if (tone === 'light' && winners.length) {
+      try {
+        const uniq = [];
+        for (let i = 0; i < winners.length; i++) {
+          const el = winners[i];
+          let dupe = false;
+          for (let k = 0; k < uniq.length; k++) {
+            const u = uniq[k];
+            if (u === el || u.contains(el) || el.contains(u)) { dupe = true; break; }
+          }
+          if (!dupe) uniq.push(el);
+        }
+        const chars = function (s) { return String(s || '').replace(/\s+/g, '').length; };
+        const docLen = chars(document.body && document.body.innerText);
+        let plateLen = 0;
+        for (let i = 0; i < uniq.length; i++) plateLen += chars(uniq[i].innerText);
+        if (docLen > 0) textShare = Math.min(1, plateLen / docLen);
+      } catch (e) { textShare = 0; }
+    }
+    return { tone: tone, light: light, dark: dark, decided: decided, textShare: textShare };
   }
 
   /* Memoised, but ONLY a decided answer is cached. 'unknown' is exactly what a
@@ -1457,14 +1643,20 @@
      'unknown', and a page that plainly ships a dark theme stayed inverted. An
      abstention is cheap to re-derive and is the one answer most likely to change,
      so it is never cached. */
-  let plateCache = { at: 0, tone: 'unknown' };
-  function plateToneCached() {
+  let plateCache = { at: 0, tone: 'unknown', ev: null };
+  /* The full evidence — tone, the vote counts and the text share — is what
+     toneNatural() needs to arbitrate against a dark root/body. `plateTone()`
+     stays as the string-only face of it, because that is what the popup path and
+     scripts/probe-plate-points.js read. */
+  function plateEvidenceCached() {
     const now = Date.now();
-    if (plateCache.tone !== 'unknown' && now - plateCache.at < 1500) return plateCache.tone;
-    const t = plateTone();
-    plateCache = { at: now, tone: t };
-    return t;
+    if (plateCache.ev && now - plateCache.at < 1500) return plateCache.ev;
+    const ev = plateSample();
+    plateCache = { at: now, tone: ev.tone, ev: ev.tone === 'unknown' ? null : ev };
+    return ev;
   }
+  function plateTone() { return plateEvidenceCached().tone; }
+  function plateToneCached() { return plateEvidenceCached().tone; }
 
   function toneNatural(ignoreFilter) {
     try {
@@ -1480,6 +1672,29 @@
       } catch (e) {}
       if (cs === 'dark' || (/(^|\s)dark(\s|$)/.test(cs) && prefersDark)) return 'dark';
       if (cs === 'light') return 'light';
+      /* ── THE ROOT/BODY FILL IS A VERDICT ABOUT THE FRAME, NOT THE PAGE (1.3.4)
+         It used to return here, and that is how an entire reading surface stayed
+         white. pi.math.cornell.edu/~mec/Summer2008/spulido/arbitrage.html is the
+         measured case: a 2008 table layout whose <body> is #333 (lum 0.200, so
+         "dark") and whose single content cell is 723 x 3117 px of white. "dark"
+         sent the page to ink-only mode, so nothing was repainted and the article
+         kept every pixel of its original glare while the palette was applied to
+         text sitting on plates the engine had decided not to look at.
+
+         A site that paints a dark FRAME around a light reading plate is a light
+         page with dark furniture, and the reading plate is where a painter would
+         look — the same rule 1.3.2 already applies when nothing paints the root.
+         So the frame's answer is kept, not returned, and the plate gets to
+         outrank it in ONE direction only: dark frame -> light plate.
+
+         `textShare` is what keeps this from hijacking a genuinely dark page that
+         happens to be showing a white dialog: a dark site's modal carries a
+         small fraction of the page's text, while a reading plate carries most of
+         it (measured 1.00 on the Cornell page). The light direction is NOT
+         overridden in the other direction — a white root with a dark content
+         plate is a dark hero or a dark card body, and calling that page dark
+         would invert a light site. */
+      let frame = null;
       for (let i = 0; i < 2; i++) {
         const el = i === 0 ? document.body : document.documentElement;
         if (!el) continue;
@@ -1490,17 +1705,24 @@
         const r = +m[0], g = +m[1], b = +m[2], a = m.length > 3 ? +m[3] : 1;
         if (a < 0.5) continue;
         const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-        if (lum <= 0.28) return 'dark';
+        if (lum <= 0.28) { frame = 'dark'; break; }
         if (lum >= 0.55) {
           if (i === 1 && isDark()) break;   // our own #fff, not the page's
-          return 'light';
+          frame = 'light'; break;
         }
         break; // opaque mid-grey — inconclusive
       }
       /* THE PLATE SAMPLE (1.3.2), before the ink fallback: a site that paints its
          canvas on a descendant is far more common than one that paints nothing,
          and ink is the weaker evidence of the two. */
-      const plate = plateToneCached();
+      const plateEv = plateEvidenceCached();
+      const plate = plateEv.tone;
+      if (frame === 'light') return 'light';
+      if (frame === 'dark') {
+        const plateCarriesReading = plate === 'light' && plateEv.decided >= 6 &&
+          plateEv.light >= plateEv.decided * 0.7 && plateEv.textShare >= 0.5;
+        return plateCarriesReading ? 'light' : 'dark';
+      }
       if (plate === 'light' || plate === 'dark') return plate;
       /* INK FALLBACK: white type on an unpainted canvas is a dark theme with no
          declaration. Sample the SITE's own ink (elements we have already painted
@@ -1683,8 +1905,12 @@
   window.__darkMode = {
     apply, revert, isDark, tone: toneNatural, host: HOST, version: VERSION,
     /* the plate question on its own, for scripts/probe-plate-points.js: a probe
-       that re-implements a measurement can only ever agree with itself. */
+       that re-implements a measurement can only ever agree with itself.
+       `plateEv` is the same measurement WITH its evidence (vote counts and the
+       share of the page's text sitting on the light plate), which is what
+       toneNatural() arbitrates on. */
     plate: plateTone,
+    plateEv: plateEvidenceCached,
     auto: () => autoOn, lightHosts: () => lightHosts, remembered: () => remembered,
     autoApplied: () => autoApplied
   };

@@ -1,5 +1,50 @@
 # DarkMode — TODO / workstream tracker
 
+## 2026-12-03 — 1.3.4: a dark frame around a light reading plate; equations that were paper
+
+Reported by Mike as a challenge case:
+`pi.math.cornell.edu/~mec/Summer2008/spulido/arbitrage.html`. Full write-up:
+`amo-release-notes-1.3.4.md`.
+
+### Done
+- [x] **`toneNatural()` no longer returns on the body fill.** A `#333` body around
+      a 723x3117 white content cell answered `dark` and put the whole page in
+      ink-only mode — nothing repainted, every word of the article on glare. The
+      frame verdict is now kept and a decisively light plate can outrank it, in
+      one direction only, gated by `textShare` (share of the page's visible text
+      inside the plate's painters: 1.00 here, small for a modal on a dark site).
+- [x] **Ink-on-paper images** (`data-cr-inkart="1"`, `filter: none`): a 64x64 tone
+      histogram separates two-tone artwork from a photograph (paper/ink/mid
+      fractions). Calibrated against the page's own images plus real colour and
+      greyscale photographs; the greyscale photo is the control that must NOT
+      flip, and does not.
+- [x] **`dimPhotos()` yields the parity** — it pinned `invert(1) brightness()`
+      inline `!important` on all eight artwork images, which no stylesheet rule
+      can outrank. The ink-art pass clears the dimmer's marker and re-sweeps.
+- [x] **`applyLabelFix()` releases a stale guess** when the plate measurement
+      arrives late (`#tangent`: bgmean 0.918 / bgcov 1.000, its two bold terms
+      pinned at written white → rendered black, 0% ink, invisible).
+- [x] **`imageColourfulness()` moved to module scope.** It lived inside
+      `startBgPhotoFix()`, so the new pass's call threw `ReferenceError` into the
+      helper's own `.catch`, which returns `null` = "unmeasurable". Silent, and it
+      looked exactly like a CORS failure for one build.
+- [x] **Verified live**: 8/8 artwork images marked, `#tangent b` 6.26:1 AA,
+      article dark, equations legible; example.com and MDN still untouched,
+      news.ycombinator.com still inverts.
+
+### Open
+- [ ] **Illustrations with tonal mid content are left at true colour**
+      (`icon8.png` paper 0.479 / mid 0.457 on this page), so they remain small
+      light rectangles. Separating a pencil sketch from a greyscale photograph by
+      tone alone is not reliable; a negative photograph is the worse failure.
+- [ ] **`cr-repaint` hosts have no ink-art path** — no page filter to ride, so
+      the marker would be a claim nothing acts on. Only the wardrobe app is on
+      that engine and it has no bitmap equations.
+- [ ] `scripts/test-inversion.py` still has the 5 pre-existing failures noted
+      under 1.3.3 (unchanged by this release; re-check before trusting it).
+
+
+
 ## 2026-12-02 — 1.3.3: the palette reaches pages that bring their own dark theme
 
 Reported by Mike: *"get it working on Google search results pages … where most of

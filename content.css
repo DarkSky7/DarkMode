@@ -103,6 +103,27 @@ html.cr-dark [data-cr-bgphoto="1"] svg image {
   filter: none !important;
 }
 
+/* ── INK-ON-PAPER ARTWORK KEEPS THE PAGE'S POLARITY (1.3.4) ──────────────────
+   The rule above restores every <img> to TRUE COLOUR, which is right for a
+   photograph and wrong for artwork painted as a bitmap. Old maths pages render
+   their equations as PNGs: black type on white paper, or black glyphs cut out on
+   transparency. Restored to true colour the first kind is a white slab in a dark
+   page and the second kind is invisible.
+
+   content.js measures each image (64x64 tone histogram: is it two-tone with
+   almost nothing between the rails, or does it spread across the mid tones like
+   a photograph?) and marks the artwork with data-cr-inkart="1". Cancelling our
+   re-invert leaves exactly ONE invert on it — the page filter — so white paper
+   becomes a dark plate with light type and dark glyphs on transparency become
+   light. Same polarity as the page, no white slabs, no invisible equations.
+
+   Specificity (0,2,1) beats the bare media rule (0,1,1), so source order does
+   not matter. Families are deliberately NOT listed here: video/canvas/iframe are
+   never artwork painted as paper, and marking one would invert a photo. */
+html.cr-dark img[data-cr-inkart="1"] {
+  filter: none !important;
+}
+
 /* smooth the inversion artifacts: dark scrollbars (not part of the doc, so
    they are NOT inverted — style them directly for the dark page) */
 html.cr-dark ::-webkit-scrollbar { background: #0b0f17; }
