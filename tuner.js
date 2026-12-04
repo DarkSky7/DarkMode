@@ -511,6 +511,56 @@
     return written;
   }
 
+  /* ── CAPTIONS MUST BE BORN TINTED, NOT TINTED LATER (1.3.5) ───────────────
+     Mike, 2026-12-03: "YouTube captions flash white before getting tinted cyan.
+     Is there a way to go to cyan before the white gets painted?"
+
+     Yes — because the white is not YouTube's idea, it is OURS arriving late. The
+     palette sweep tags text AFTER it exists (`MutationObserver` → debounce →
+     `sweepTone`), and a caption segment is created and painted inside the same
+     frame the cue starts. So the first frames are the site's own white, and the
+     accent lands a tick later: the flash is the gap between the paint and our
+     sweep, not a site behaviour we have to fight.
+
+     The fix is to stop racing the sweep for this one surface: a rule that is
+     already in the stylesheet BEFORE any caption element exists. `applyRules()`
+     runs at document_start (storage read, ~tens of ms) and re-runs on every
+     palette change, while captions only appear once playback reaches a cue with
+     CC on — so by construction the rule is in place first.
+
+     The colour written depends on the ENGINE, and both must be covered:
+
+       html.cr-dark  the page carries `filter: invert(1)`, so write the
+                     COMPLEMENT of the palette ink — exactly why `cssText()`
+                     complements odd-parity rules.
+       html.cr-ink   no filter anywhere (a site with its own dark theme that the
+                     auto-dark guard handed back; YouTube is one), so write the
+                     palette ink itself.
+
+     Getting this wrong is not cosmetic: measured on youtube.com/watch 2026-12-03,
+     the page sits in `cr-ink` (class list `… cr-ink`), so a complement-only rule
+     would have painted captions salmon and, worse, been gated on a class that
+     disappears the moment the guard backs out — which is precisely the window in
+     which the white flash happens.
+
+     Only ink, deliberately. Caption backgrounds, the shadow and the window frame
+     are already handled (or deliberately left) by the cap sweep; changing them
+     here would be a second writer on the same pixels (the 1.1.1 lesson). */
+  function captionInkRule() {
+    if (!accentOn) return '';
+    const p = parseRGB(paletteInk());
+    if (!p) return '';
+    const rgb = (c) => 'rgb(' + c[0] + ',' + c[1] + ',' + c[2] + ')';
+    const rule = (root, colour) =>
+      '\n' + root + ' .ytp-caption-segment,'
+      + '\n' + root + ' .ytp-caption-segment span,'
+      + '\n' + root + ' .caption-window .ytp-caption-segment'
+      + '\n{ color: ' + colour + ' !important;'
+      + ' -webkit-text-fill-color: ' + colour + ' !important; }';
+    return rule('html.cr-dark', rgb([255 - p[0], 255 - p[1], 255 - p[2]]))
+         + rule('html.cr-ink', rgb(p));
+  }
+
   function applyRules() {
     if (!styleEl) {
       styleEl = document.createElement('style');
@@ -523,7 +573,7 @@
        saved rule always wins the cascade. */
     const def = defaultRule();
     const all = (def ? [def] : []).concat(globalRules).concat(perHost).concat(pending ? [pending] : []);
-    styleEl.textContent = cssText(all);
+    styleEl.textContent = cssText(all) + captionInkRule();
     // Tag first? No: the stylesheet must exist before tagging, so the attribute
     // immediately has a rule to attach to. Sweep after writing, then re-sweep
     // anything the observer sees appear later.
