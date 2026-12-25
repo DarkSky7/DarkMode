@@ -9,7 +9,7 @@
    content.css and do nothing until the class exists. */
 (function () {
   'use strict';
-  const VERSION = '1.3.5';
+  const VERSION = '1.3.11';
   const HOST = location.hostname.replace(/^www\./, '');
 
   if (window.top !== window) return; // frames: parent handles the page
@@ -1250,6 +1250,52 @@
       return best;
     }
 
+    /* DOES THE INK SIT ON ITS OWN OPAQUE PLATE? (1.3.10)
+       `if (hadText) return` used to veto a restore outright, because
+       double-inverting a subtree returns its ink to the site's LIGHT-theme
+       colour — correct when that ink floats directly on the photo, invisible
+       when it has a plate of its own to invert with it.
+
+       Measured on aliexpress.us/p/shoppingcart (Mike, 2026-12-11): the cart
+       thumbnail is `div.cart-product-img`, 120x120, background-size: contain,
+       no-repeat, painting the product photo as a background-image — and the page
+       renders its stock badge as `div.cart-product-img-tip` INSIDE that same
+       element: "Only 1 left", white ink on an opaque rgb(106,106,106) plate,
+       120x24. So showsText() returned true and the restore was vetoed. Rows with
+       no badge were restored, rows with a badge stayed film negatives — a mixed
+       result that reads as a selector bug and is not. Instrumented: those
+       elements were measured (data-cr-bgmean 0.70-0.82) with spread 0.95-1.00,
+       distinct 36-61, i.e. wouldRestore = true, and then returned at the veto.
+
+       When the ink has its own opaque plate the plate inverts too:
+       rgb(106,106,106) -> rgb(149,149,149), white -> black. Contrast survives and
+       the badge stays readable on the restored photo. So the veto now asks
+       whether the ink is plated instead of whether any text exists. Ink with no
+       plate within four hops is still a hard veto — that is the Ambient Weather
+       case (#313236 ink on #000000, contrast 1.64:1) that the veto was built for. */
+    function inkOnOwnPlate(el) {
+      try {
+        const kids = el.querySelectorAll('*');
+        let seen = 0;
+        for (let i = 0; i < kids.length && i < 400 && seen < 12; i++) {
+          const t = kids[i];
+          if (t.children.length || !String(t.textContent || '').trim()) continue;
+          const tcs = getComputedStyle(t);
+          if (tcs.visibility === 'hidden' || tcs.display === 'none') continue;
+          seen++;
+          let n = t, plated = false;
+          for (let hop = 0; hop < 4 && n && n !== el; hop++) {
+            let c = null;
+            try { c = parseCssColour(getComputedStyle(n).backgroundColor); } catch (e) { c = null; }
+            if (c && c[3] >= 0.5) { plated = true; break; }
+            n = n.parentElement;
+          }
+          if (!plated) return false;      // ink straight on the photo
+        }
+        return seen > 0;                  // no ink we could locate -> keep the veto
+      } catch (e) { return false; }
+    }
+
     function pass() {
       if (!isDark()) return;
       const els = document.querySelectorAll('*');
@@ -1354,8 +1400,9 @@
             }
 
             /* (2) the original photo / wordmark rules, unchanged — and they still
-               refuse an element that carries visible text. */
-            if (hadText) return;
+               refuse an element whose visible text has NO plate of its own to
+               ride the invert with (see inkOnOwnPlate above; 1.3.10). */
+            if (hadText && !inkOnOwnPlate(node)) return;
             if (repeats && autoSize) return;                // decorative tile/plate
             /* Three ways to earn a restore, and the sat-only rule that used to
                be the whole test still covers the large case it was written for:

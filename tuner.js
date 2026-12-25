@@ -574,6 +574,9 @@
     const def = defaultRule();
     const all = (def ? [def] : []).concat(globalRules).concat(perHost).concat(pending ? [pending] : []);
     styleEl.textContent = cssText(all) + captionInkRule();
+    /* 1.3.11: the same rules, re-scoped for shadow trees and adopted into every
+       open root — a document stylesheet cannot match inside one. */
+    try { adoptShadowToneCss(styleEl.textContent); } catch (e) {}
     // Tag first? No: the stylesheet must exist before tagging, so the attribute
     // immediately has a rule to attach to. Sweep after writing, then re-sweep
     // anything the observer sees appear later.
@@ -614,6 +617,45 @@
   function fillsAllowed() { return window.top === window; }
 
   /* ───────────────────────────────────────── colour maths ────────────── */
+  /* ── CSS COLOUR 4: lab() / oklch() / hsl() ARE PAINTED COLOURS (1.3.7) ─────
+     A computed colour comes back in the AUTHOR's function, not as rgb(). Sites
+     on modern toolchains (Tailwind v4 emits oklch, the-playground.fr emits lab)
+     therefore hand us `lab(85.1236 -0.612259 -3.7138)` where every earlier site
+     handed us rgb(). The regexes above know hex and rgb() only, so every such
+     element measured as UNMEASURABLE and was skipped by rendersOf() — a page
+     whose body copy is lab() keeps its white text while its rgb() headings get
+     tinted. Measured on the-playground.fr, 2026-12-05: all 35 <p> elements
+     `lab(85.12 -0.61 -3.71)`, data-dm-tone absent on every one, 53 other
+     elements toned. That is exactly the reported "only section headers change".
+     A 1x1 canvas converts any colour the engine can paint into the sRGB bytes
+     the screen actually shows — the only conversion guaranteed to agree with
+     the paint, and it costs one getImageData per distinct string (cached). */
+  const colourCache = new Map();
+  let colourCtx = null;
+  const CANVAS_COLOUR = /^(lab|oklab|lch|oklch|hsl|hsla|hwb|color)\(/i;
+  function cssColourToRGBA(str) {
+    if (colourCache.has(str)) return colourCache.get(str);
+    let out = null;
+    try {
+      if (!colourCtx) {
+        const c = document.createElement('canvas');
+        c.width = c.height = 1;
+        colourCtx = c.getContext('2d', { willReadFrequently: true });
+      }
+      if (colourCtx) {
+        colourCtx.clearRect(0, 0, 1, 1);
+        /* Reset first: an unparseable fillStyle assignment is IGNORED, so
+           without this the previous colour would be measured instead. */
+        colourCtx.fillStyle = '#000000';
+        colourCtx.fillStyle = str;
+        colourCtx.fillRect(0, 0, 1, 1);
+        const d = colourCtx.getImageData(0, 0, 1, 1).data;
+        out = [d[0], d[1], d[2], d[3] / 255];
+      }
+    } catch (e) { out = null; }
+    if (colourCache.size < 512) colourCache.set(str, out);   // bounded: pages ship few distinct inks
+    return out;
+  }
   function parseRGB(str) {
     if (!str) return null;
     const s = String(str).trim();
@@ -627,11 +669,24 @@
       const h = m[1];
       return [parseInt(h[0] + h[0], 16), parseInt(h[1] + h[1], 16), parseInt(h[2] + h[2], 16), 1];
     }
+    /* #rrggbbaa / #rgba — CSS Color 4 hex alpha, same class of miss as lab(). */
+    m = /^#([0-9a-f]{8})$/i.exec(s);
+    if (m) {
+      const n = parseInt(m[1].slice(0, 6), 16);
+      return [(n >> 16) & 255, (n >> 8) & 255, n & 255, parseInt(m[1].slice(6, 8), 16) / 255];
+    }
+    m = /^#([0-9a-f]{4})$/i.exec(s);
+    if (m) {
+      const h = m[1];
+      return [parseInt(h[0] + h[0], 16), parseInt(h[1] + h[1], 16), parseInt(h[2] + h[2], 16), parseInt(h[3] + h[3], 16) / 255];
+    }
     m = /rgba?\(([^)]+)\)/i.exec(s);
     if (m) {
       const p = m[1].split(',').map((x) => parseFloat(x));
       return [p[0] | 0, p[1] | 0, p[2] | 0, p.length > 3 ? p[3] : 1];
     }
+    /* Anything else the engine can paint, resolved by the engine itself. */
+    if (CANVAS_COLOUR.test(s) || /^transparent$/i.test(s)) return cssColourToRGBA(s);
     return null;
   }
 
@@ -1115,6 +1170,16 @@
       const f = getComputedStyle(node).filter;
       if (f && f !== 'none' && /invert\(\s*(?:1|100%)\s*\)/.test(f)) n++;
       if (node.parentElement) { node = node.parentElement; continue; }
+      /* A SHADOW ROOT'S HOST IS THE NEXT ANCESTOR (1.3.11). Without this the walk
+         stopped dead at the boundary and reported parity 0 for ink inside a web
+         component — so any sweep that could see shadow text would have written
+         the uncompensated colour and repainted it the wrong way. Measured on
+         aps.org/archives/.../200210/history.cfm, whose whole article body is an
+         open shadow root under `html.cr-dark`: the <p> elements sit at true
+         depth 1 and read 0 from inside the tree. */
+      let sroot = null;
+      try { sroot = node.getRootNode ? node.getRootNode() : null; } catch (e) { sroot = null; }
+      if (sroot && sroot.host) { node = sroot.host; continue; }
       /* A filter does not stop at a frame boundary (2026-11-21). The page's
          `html{filter:invert(1)}` paints the iframe's CONTENT, and the iframe
          element's own filter cancels it — so the parity that decides how ink
@@ -1522,8 +1587,19 @@
      A spread of 24/255 is still imperceptibly grey (it also covers the warm
      #9f9b8d family), while Google's blue links (spread 110) and any real badge
      colour stay out. Applies to the master palette on `cr-ink` only — the
-     light-page behaviour is untouched. */
-  const CAST_MAX = 24;
+     light-page behaviour is untouched.
+
+     24 -> 32 (1.3.6, 2026-12-05). Reddit's dark theme paints COMMENT BODIES at
+     #b7cad4 — a cool white carrying 29/255 of spread and HSL saturation 0.252,
+     so it cleared the broad test by nothing and failed the strict one: every
+     comment paragraph on a 105-comment thread stayed white while the header and
+     sidebar around it were accented (measured on r/boardgames, 414 elements
+     toned and 0 comment bodies). Spread 29 is the same "white with a cast" the
+     Google case describes, and five units of spread was the entire difference.
+     32/255 still leaves a wide margin below anything that is actually a colour:
+     the nearest real accent in the same measurement is 88 (a pale blue link),
+     and a saturated link is 176. */
+  const CAST_MAX = 32;
   function inkIsLightBroad(hex) {
     if (inkIsLight(hex)) return true;
     const c = parseRGB(hex);
@@ -2236,11 +2312,124 @@
       .filter((r) => r && r.id && (r.match === 'light' || (r.match === 'color' && r.from)));
   }
 
+  /* ══════════════ SHADOW ROOTS (1.3.11, 2026-12-25) ═══════════════════════
+     aps.org/archives/publications/apsnews/200210/history.cfm serves the ENTIRE
+     article body inside an open shadow root (div.shadow-root): 13 <p> and 5095
+     characters of body copy, authored #000, which the page invert turns into
+     pure white — and not one of them tagged. Two reasons, both structural:
+
+       1. document.querySelectorAll('*') stops at the shadow boundary, so the
+          sweep never saw a single paragraph. Measured: 39 text elements
+          visible in the light DOM, 176 tagged, 0 of the shadow body tagged.
+       2. a document stylesheet cannot match inside the tree anyway — the tone
+          rules are keyed on `:root:is(.cr-dark,…)`, and `:root` matches nothing
+          inside a shadow tree.
+
+     content.js already solves the same boundary for media (SHADOW_MEDIA_CSS,
+     :host-context). The tone rules have the same shape, so: rewrite DARK_SCOPE
+     to the :host-context() form, and adopt the result into every open root the
+     sweep walks as a constructable stylesheet. Closed roots stay unreachable,
+     by design. */
+  const SHADOW_SCOPES = [':host-context(html.cr-dark)', ':host-context(html.cr-frame-dark)',
+    ':host-context(html.cr-repaint)', ':host-context(html.cr-ink)'];
+  let shadowSheet = null, shadowSheetCss = '';
+
+  /** Rewrite the tone rules for shadow trees: repeat the :host-context() prefix
+      on every alternative of each rule. (A naive `DARK_SCOPE -> "a,b,c"` swap makes
+      the first three alternatives bare `:host-context(...)`, which paints the HOST
+      instead of the tagged element — measured live, then fixed here.) Tone rules
+      only: a saved selector rule was written for the light DOM and is left out. */
+  function shadowScopeCss(css) {
+    if (!css) return '';
+    const lines = css.split('\n');
+    const out = [];
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i];
+      if (ln.indexOf(DARK_SCOPE) !== 0) continue;
+      const rest = ln.slice(DARK_SCOPE.length);
+      const parts = [];
+      for (let s = 0; s < SHADOW_SCOPES.length; s++) parts.push(SHADOW_SCOPES[s] + rest);
+      out.push(parts.join(','));
+    }
+    return out.join('\n');
+  }
+
+  /** Every open shadow root under `node`, breadth-first, bounded. */
+  function openShadowRoots(node, depth, out) {
+    out = out || [];
+    if (!node || depth > 6 || out.length > 64) return out;
+    let els;
+    try { els = node.querySelectorAll ? node.querySelectorAll('*') : []; } catch (e) { return out; }
+    for (let i = 0; i < els.length && out.length <= 64; i++) {
+      const r = els[i].shadowRoot;
+      if (r) { out.push(r); openShadowRoots(r, depth + 1, out); }
+    }
+    return out;
+  }
+
+  /** [start ...descendants], piercing OPEN shadow roots (bounded). */
+  function collectWithShadows(start, cap) {
+    const out = [start];
+    (function walk(node, depth) {
+      if (!node || depth > 6 || out.length >= cap) return;
+      let els;
+      try { els = node.querySelectorAll('*'); } catch (e) { return; }
+      for (let i = 0; i < els.length && out.length < cap; i++) out.push(els[i]);
+      for (let i = 0; i < els.length && out.length < cap; i++) {
+        if (els[i].shadowRoot) walk(els[i].shadowRoot, depth + 1);
+      }
+    })(start, 0);
+    return out;
+  }
+
+  /** Rewrite the tone CSS for shadow trees and adopt it into every open root. */
+  function adoptShadowToneCss(css) {
+    if (!css) return;
+    const scoped = shadowScopeCss(css);
+    if (!scoped) return;
+    try {
+      if (!shadowSheet) shadowSheet = new CSSStyleSheet();
+      if (shadowSheetCss !== scoped) { shadowSheet.replaceSync(scoped); shadowSheetCss = scoped; }
+    } catch (e) {
+      /* Recorded, not swallowed: a rejected sheet is invisible otherwise, and
+         the first version of this feature "adopted" a sheet that replaceSync had
+         refused (the bad selector list above) leaving the page unchanged. */
+      try {
+        document.documentElement.setAttribute('data-dm-shadowerr', String(e).slice(0, 120));
+      } catch (e2) {}
+      return;
+    }
+    const roots = openShadowRoots(document, 0, []);
+    for (let i = 0; i < roots.length; i++) {
+      try {
+        const cur = roots[i].adoptedStyleSheets || [];
+        if (cur.indexOf(shadowSheet) === -1) roots[i].adoptedStyleSheets = cur.concat([shadowSheet]);
+      } catch (e) {}
+    }
+  }
+
+  /** Re-adopt into whatever open roots exist NOW. Shadow hosts are frequently
+      attached after the first applyRules() (React mounts div.shadow-root late on
+      aps.org), so adoption has to ride the same re-check ladder as the sweep. */
+  function refreshShadowRules() {
+    if (styleEl && styleEl.textContent) adoptShadowToneCss(styleEl.textContent);
+  }
+
   function clearStaleTones(live) {
     const marked = document.querySelectorAll('[' + TONE_ATTR + ']');
     for (let i = 0; i < marked.length; i++) {
       const v = marked[i].getAttribute(TONE_ATTR) || '';
       if (!live.has(v.slice(0, -1))) marked[i].removeAttribute(TONE_ATTR);
+    }
+    /* shadow-tagged text is invisible to that query (1.3.11) */
+    const roots = openShadowRoots(document, 0, []);
+    for (let r = 0; r < roots.length; r++) {
+      let smarked;
+      try { smarked = roots[r].querySelectorAll('[' + TONE_ATTR + ']'); } catch (e) { continue; }
+      for (let i = 0; i < smarked.length; i++) {
+        const v = smarked[i].getAttribute(TONE_ATTR) || '';
+        if (!live.has(v.slice(0, -1))) smarked[i].removeAttribute(TONE_ATTR);
+      }
     }
   }
 
@@ -2273,7 +2462,10 @@
 
     const start = scope || document.body || document.documentElement;
     if (!start || start.nodeType !== 1) return 0;
-    const all = [start].concat(Array.prototype.slice.call(start.querySelectorAll('*'), 0, 8000));
+    /* 1.3.11: the walk has to pierce OPEN shadow roots. `querySelectorAll('*')`
+       stops at the boundary, which is why aps.org's shadow-hosted article body
+       was 13 paragraphs of pure-white text that no sweep ever saw. */
+    const all = collectWithShadows(start, 8000);
 
     /* TWO PASSES — decide, then write. Tagging a parent repaints its children
        through inheritance, so a single measure+tag loop compares the CHILDREN
@@ -2370,6 +2562,26 @@
       scheduleSweep();
     });
     mo.observe(document.documentElement, { childList: true, subtree: true });
+    /* SHADOW ROOTS NEED THEIR OWN OBSERVER (1.3.11). Mutations inside a shadow
+       tree do not surface on the host, so text a component renders AFTER the
+       first sweep would never be re-examined. Observe every open root we can
+       see, once each, and re-check on the same timer ladder the light DOM gets. */
+    const seenRoots = new WeakSet();
+    const observeShadowRoots = function () {
+      if (!mo) return;
+      const roots = openShadowRoots(document, 0, []);
+      for (let i = 0; i < roots.length; i++) {
+        if (seenRoots.has(roots[i])) continue;
+        seenRoots.add(roots[i]);
+        try { mo.observe(roots[i], { childList: true, subtree: true }); } catch (e) {}
+      }
+    };
+    try { observeShadowRoots(); } catch (e) {}
+    [600, 1800, 4000, 9000].forEach(function (t) {
+      setTimeout(function () {
+        try { observeShadowRoots(); refreshShadowRules(); sweepTone(); } catch (e) {}
+      }, t);
+    });
     // Belt and braces: the parser's own insertions arrive as mutations, but a
     // document-lifecycle sweep cannot be starved by anything.
     ['DOMContentLoaded', 'load'].forEach((ev) => {
@@ -2384,6 +2596,7 @@
       const roots = pendingRoots;
       pendingRoots = [];
       for (let i = 0; i < roots.length; i++) sweepTone(roots[i]);
+      try { refreshShadowRules(); } catch (e) {}
       if (fillsAllowed() && engineOn()) capSurfaces();   // late-rendered fills (the Checkout button renders late)
     }, 120);
   }

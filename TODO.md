@@ -1,5 +1,98 @@
 # DarkMode — TODO / workstream tracker
 
+## 2026-12-25 — 1.3.11: the article was inside a shadow root
+
+Reported by Mike: "most of the text" on
+`aps.org/archives/publications/apsnews/200210/history.cfm` stays white with
+DarkMode enabled. Full write-up: `amo-release-notes-1.3.11.md`.
+
+### Done
+- [x] **Diagnosed by census, not by reading source**: the light DOM was fine
+      (176 elements tagged, H1 cyan); the article body — 13 `<p>`, 5095 chars —
+      lives in an open shadow root (`div.shadow-root`) with *zero* elements
+      tagged and authored `rgb(0,0,0)` → `rgb(255,255,255)` after the page
+      invert. Two structural causes: `querySelectorAll` stops at the shadow
+      boundary, and a document stylesheet's `:root:is(.cr-dark…)` prefix matches
+      nothing inside a shadow tree.
+- [x] **`invertDepth()` hops the shadow boundary** via `getRootNode().host`
+      (previously reported parity 0 inside a root, which would have tagged `…e`
+      and painted the paragraph backwards).
+- [x] **`collectWithShadows()`** — the sweep now walks open roots (depth ≤ 6,
+      8000-node cap); **`adoptShadowToneCss()`** re-scopes each tone rule to
+      `:host-context(html.cr-dark)` ×4 engine classes and adopts it as a
+      constructable stylesheet into every open root; **`refreshShadowRules()`**
+      re-adopts on the 600 ms–9 s ladder and after each debounced sweep
+      (React attaches the host late); **`clearStaleTones()`** is shadow-aware;
+      **`observeShadowRoots()`** observes each root (host mutations don't show
+      inside).
+- [x] Two wrong turns recorded in the notes: the naive `DARK_SCOPE → "a,b,c"`
+      rewrite (bare `:host-context()` alternatives painted the host), and a
+      `replaceSync()` rejection swallowed by `catch` — a rejected sheet now
+      stamps `data-dm-shadowerr` on `<html>`.
+- [x] Verified in Chromium 161 with the extension loaded: 0/13 → 13/13 shadow
+      text elements toned; rendered body copy `255,255,255` → `47,158,174`
+      (palette); paragraph crop mean ink `43,147,162` on black; adopted sheets
+      1 → 2; `data-dm-shadowerr` unset.
+- [x] Version bumped in **both** places (`manifest.json`, `content.js`
+      `const VERSION`); `scripts/package.py` re-staged and re-synced
+      `dist/DarkMode-current`.
+
+### Open
+- [ ] **Mike must click ↻ Reload on the DarkMode card** (`brave://extensions`)
+      and reload the tab — the content scripts on the live page are still the
+      1.3.10 build until then.
+- [ ] **Not verified in Firefox/Zen** (no CDP). Constructable stylesheets have
+      shipped for media since 1.0.25, so the mechanism is not new there, but it
+      is unmeasured for ink.
+- [ ] **Closed shadow roots are out of scope** (`attachShadow({mode:'closed'})`),
+      as is cross-origin-frame text. No marker/list surfaces them yet.
+- [ ] **Not re-measured on another shadow-heavy site** (Reddit's ~370 roots,
+      AliExpress components): the sweep now walks into every open root on every
+      page, so a same-day pass on those two is worth doing to confirm no
+      regression in tag counts.
+- [ ] Carried from 1.3.10: retire the duplicate unpacked DarkMode entries in
+      Brave (`repo root` + `dist/DarkMode-current`); re-base the stale
+      `test-bgphoto.py` / `test-inversion.py` failures.
+
+
+## 2026-12-11 — 1.3.10: a stock badge was vetoing the photo restore
+
+Reported by Mike: AliExpress shopping-cart product images rendering as film
+negatives. Full write-up: `amo-release-notes-1.3.10.md`.
+
+### Done
+- [x] **`hadText` veto now asks whether the ink has its own plate**
+      (`inkOnOwnPlate()`). The cart thumbnail `div.cart-product-img` (120x120,
+      `background-size: contain`, photo as inline `background-image`) contains the
+      page's own stock badge `div.cart-product-img-tip` — "Only 1 left", white ink
+      on an opaque `rgb(106,106,106)` plate. `showsText()` therefore vetoed the
+      restore, so rows *with* a badge stayed negatives while badge-less rows were
+      fine. Ink with a plate inverts with its plate, so contrast survives; ink with
+      no plate within four hops still vetoes (the Ambient Weather lesson).
+- [x] **Measured, not assumed**: those elements were already being measured
+      (`data-cr-bgmean` 0.70–0.82) with `spread` 0.95–1.00 and `distinct` 36–61,
+      i.e. `wouldRestore` true, and returned at the veto. Ink-art pass, tile guard
+      (`no-repeat`/`contain`) and the 60-per-pass budget (queue = 4, and 0 by 6 s)
+      were each excluded by instrumentation.
+- [x] **Verified before/after in Chromium 161** at 888 px: 120x120 photos at net
+      invert depth 1 went 4/4 → 0/4; the remaining depth-1 elements are the tiled
+      120x24 tip strips and ink-on-paper promo strips, inverted on purpose.
+      Rendered-vs-source pixel check: rendered = source x 0.71–0.81 (the panel
+      cap's trim), never `1 - source`.
+- [x] Version bumped in **both** places (`manifest.json`, `content.js`
+      `const VERSION`) — the 1.3.5 lesson.
+
+### Open
+- [ ] **Not verified in Firefox/Zen** (no CDP). Chromium 161 only.
+- [ ] **Measured on a 4-item guest cart**, not Mike's ten-row cart. Same product
+      URLs, fault reproduced 4/4, but it is not his session.
+- [ ] **Retire the duplicate unpacked entries in Brave** — see the 2026-09-04
+      item. Two copies (repo root + `dist/DarkMode-current`) are both loaded; until
+      one is removed, a mixed per-image result cannot be attributed to one build.
+- [ ] `scripts/test-bgphoto.py` reports **2 failures** and `scripts/test-inversion.py`
+      **5** on this tree; they predate this change (`test-inversion.py`'s five are
+      already noted under 1.3.3) but should be re-based rather than carried.
+
 ## 2026-12-03 — 1.3.4: a dark frame around a light reading plate; equations that were paper
 
 Reported by Mike as a challenge case:
@@ -88,6 +181,64 @@ Full write-up: `amo-release-notes-1.3.3.md`.
       broad, the natural knob is a per-host opt-out reusing `dmLightHosts`, or
       gating ink-only on `darkHosts` (sites the user remembered) rather than
       auto-dark.
+
+## 2026-12-05 — 1.3.7: `lab()` ink was unmeasurable, so the body text stayed white
+
+Reported by Mike: *"the-playground.fr/en/blog/alternative-meetup-gratuite has a lot
+of white text (DarkMode is only affecting section & topic headers)."* Full
+write-up: `amo-release-notes-1.3.7.md`.
+
+### Done
+- [x] **`parseRGB()` resolves CSS Color 4 values** through a 1×1 canvas
+      (`fillStyle` → `getImageData`), covering `lab()`, `oklch()`, `lch()`,
+      `hsl()`, `hwb()`, `color()`; memoised, capped at 512 distinct strings.
+      The page paints body copy `lab(85.12 -0.61 -3.71)` while its headings are
+      `rgb()`, so exactly the headings toned — 53 toned, all 31 long `<p>`
+      untouched. After: 163 toned, every `<p>` at the palette.
+- [x] Context is reset to `#000000` before each `fillStyle` assignment —
+      assigning an unparseable colour is silently IGNORED, so without the reset
+      the previous colour would be measured.
+- [x] `#rrggbbaa` / `#rgba` hex alpha added (same family of miss).
+- [x] Regressions re-checked same session: Reddit 442 toned / bodies cyan / links
+      `rgb(100,142,252)`; Google SERP 351 toned / links `rgb(153,195,255)`.
+
+### Note
+- 1.3.6 (Reddit `CAST_MAX` 24 → 32) was built and synced but never installed, so
+  the next XPI carries both fixes.
+
+## 2026-12-05 — 1.3.6: Reddit's comment bodies were five units too coloured
+
+Reported by Mike: *"all of the discussion text on
+reddit.com/r/boardgames/comments/1gt5aky/… is still white."* Full write-up:
+`amo-release-notes-1.3.6.md`.
+
+### Done
+- [x] **`CAST_MAX` 24 -> 32** in `inkIsLightBroad()`. Reddit's dark theme paints
+      comment bodies at `#b7cad4` — HSL saturation 0.252 (fails `inkIsLight`'s
+      0.20) and channel spread 29 (failed the 1.3.3 broad test's 24). Both gates
+      refused the entire discussion while 414 header/sidebar elements were
+      accented. Nearest real accent on the page: spread 88 (pale blue link),
+      176 (Reddit link blue), so 32 sits in an empty band.
+- [x] **Scope is provably narrow**: both `inkIsLightBroad` call sites are gated
+      on `inkOnly`, so inverted (`cr-dark`) pages cannot see this change at all.
+- [x] **Verified live** (Chromium 140, unpacked): comment `<p>` went from
+      `color: rgb(183,202,212)` + no marker to `data-dm-tone="dmDefInke"` /
+      `rgb(47,158,174)`; links keep `rgb(100,142,252)`; `Log In` keeps white on
+      `rgb(217,57,0)`; `plateLoud` still protects white-on-plate labels.
+- [x] Regression spot-check on an ink-only page that is not Reddit (Google SERP,
+      `cr-ink`): links stay `rgb(153,195,255)`, tone lands only on neutral ink —
+      no teal wall (the 1.3.3 Casimir lesson holds).
+
+### Open
+- [ ] **AliExpress "many inverted images along the right side" is UNREPRODUCED.**
+      Measured the reported BundleDeals2 URL in a clean Chromium at 1238/1400/1920
+      px: 90 of 91 visuals at correct parity; the only odd element is
+      `div#subcart` (360x936 right rail) whose background is an invisible
+      skeleton placeholder (`S49257254516746fa8350d5497523c9e1j/400x1015.png`,
+      1.7 KB of white blocks). Item pages (`/item/3256812819183049.html`) showed
+      `#sidecart` + `price-default--bannerTop` + one 220x220 thumb inverted at
+      12 s and clean by 14 s — a restore-race signature, not a permanent miss.
+      Needs Mike's screenshot to name the mechanism.
 
 ## 2026-12-05 — 1.3.2: the whole site, not every page; the tripled invert
 
